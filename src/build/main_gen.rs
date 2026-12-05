@@ -1669,6 +1669,20 @@ impl Default for HrExecStats {
     }
 }
 
+#[derive(Clone, PartialEq, Debug)]
+struct HrExecOutcome {
+    stats: HrExecStats,
+    journal: HrJournal,
+}
+
+impl Default for HrExecOutcome {
+    fn default() -> Self { HrExecOutcome {
+            stats: HrExecStats::default(),
+            journal: HrJournal::default(),
+        }
+    }
+}
+
 impl __Disp for HrCounts {
     fn __disp(&self) -> String {
         "HrCounts { ".to_string() + &(vec!["total".to_string() + ": " + &self.total.__disp(), "ok".to_string() + ": " + &self.ok.__disp(), "unchanged".to_string() + ": " + &self.unchanged.__disp(), "skipped".to_string() + ": " + &self.skipped.__disp(), "problems".to_string() + ": " + &self.problems.__disp()]).join(", ") + " }"
@@ -1690,6 +1704,12 @@ impl __Disp for HrCtx {
 impl __Disp for HrEntry {
     fn __disp(&self) -> String {
         "HrEntry { ".to_string() + &(vec!["path".to_string() + ": " + &self.path.__disp(), "dir".to_string() + ": " + &self.dir.__disp(), "name".to_string() + ": " + &self.name.__disp(), "stem".to_string() + ": " + &self.stem.__disp(), "ext".to_string() + ": " + &self.ext.__disp(), "is_dir".to_string() + ": " + &self.is_dir.__disp(), "size".to_string() + ": " + &self.size.__disp(), "mtime".to_string() + ": " + &self.mtime.__disp()]).join(", ") + " }"
+    }
+}
+
+impl __Disp for HrExecOutcome {
+    fn __disp(&self) -> String {
+        "HrExecOutcome { ".to_string() + &(vec!["stats".to_string() + ": " + &self.stats.__disp(), "journal".to_string() + ": " + &self.journal.__disp()]).join(", ") + " }"
     }
 }
 
@@ -2897,7 +2917,8 @@ fn hr_ses_apply(mut ses: HrSession) -> HrSession {
 ;
     let r = hr_exec_apply(j.clone());
     let mut stats = HrExecStats { renamed: 0i64, failed: 0i64, skipped: 0i64, two_phase: 0i64, log: "".to_string(), };
-    match (r).clone() { Ok(x) => {  stats = x.clone(); }, Err(e) => {  s2.last_ok = false;
+    match (r).clone() { Ok(x) => {  stats = x.stats.clone().clone();
+let _ = hr_journal_save_atomic(x.journal.clone()); }, Err(e) => {  s2.last_ok = false;
 s2.last_failed = __neg(1i64);
 return s2.clone() }, };
     s2.last_renamed = stats.renamed.clone().clone();
@@ -2919,7 +2940,8 @@ s2.last_failed = __neg(1i64);
 return s2.clone() }, };
     let r = hr_exec_undo(j.clone());
     let mut stats = HrExecStats { renamed: 0i64, failed: 0i64, skipped: 0i64, two_phase: 0i64, log: "".to_string(), };
-    match (r).clone() { Ok(x) => {  stats = x.clone(); }, Err(e) => {  s2.last_ok = false;
+    match (r).clone() { Ok(x) => {  stats = x.stats.clone().clone();
+let _ = hr_journal_save_atomic(x.journal.clone()); }, Err(e) => {  s2.last_ok = false;
 s2.last_failed = __neg(1i64);
 return s2.clone() }, };
     s2.last_renamed = stats.renamed.clone().clone();
@@ -5792,6 +5814,7 @@ if __len_s(&vv) > 0i64 && vv != name {
     rows.push(HrPlanRow { index: i.clone(), entry_path: e.path.clone(), entry_dir: e.dir.clone(), from_name: e.name.clone(), to_name: name.clone(), override_to: override_to.clone(), to_dir: to_dir.clone(), status: status.clone(), detail: detail.clone(), two_phase: two_phase.clone(), moved: moved.clone(), included: true, size: e.size.clone(), mtime: e.mtime.clone(), diff: diff.clone(), });
     i = __add(i, 1i64);
 }
+    rows = hr_plan_mark_occupied(rows.clone().clone(), fs.clone(), sep.clone(), excluded.clone().clone());
     let mut keys: Vec<String> = Vec::new();
     let mut key_rows: Vec<Vec<i64>> = Vec::new();
     let mut i2 = 0i64;
@@ -5877,6 +5900,80 @@ if __len_s(&vv) > 0i64 && vv != name {
     return rows.clone().clone().clone()
 }
 
+fn hr_plan_mark_occupied(mut rows: Vec<HrPlanRow>, mut fs: HrFs, mut sep: String, mut excluded: Vec<i64>) -> Vec<HrPlanRow> {
+    let mut movers = __Map::new();
+    let mut i = 0i64;
+    while i < ((rows).len() as i64) {
+    let r = rows[(i) as usize].clone().clone();
+    let mut is_ex = false;
+    let mut ei = 0i64;
+    while ei < ((excluded).len() as i64) {
+    if excluded[(ei) as usize].clone() == r.index.clone() {
+    is_ex = true;
+}
+;
+    ei = __add(ei, 1i64);
+}
+    if !(is_ex) && r.included.clone() && r.status.clone() == "ok".to_string() {
+    let mut p = hr_join_path(r.entry_dir.clone(), r.from_name.clone(), sep.clone());
+    if fs.case_insensitive.clone() {
+    p = hr_lower(p.clone());
+}
+;
+    movers.insert(p.clone(), ("1".to_string()).clone());
+}
+;
+    i = __add(i, 1i64);
+}
+    let mut out: Vec<HrPlanRow> = Vec::new();
+    let mut j = 0i64;
+    while j < ((rows).len() as i64) {
+    let r = rows[(j) as usize].clone().clone();
+    let mut bad = false;
+    if r.status.clone() == "ok".to_string() {
+    let from_path = hr_join_path(r.entry_dir.clone(), r.from_name.clone(), sep.clone());
+    let to_path = hr_join_path(r.to_dir.clone(), r.to_name.clone(), sep.clone());
+    if to_path != from_path {
+    let mut occupied = __file_exists(&to_path) || __is_dir(&to_path);
+    if occupied {
+    let mut key = to_path.clone().clone();
+    let mut self_key = from_path.clone().clone();
+    if fs.case_insensitive.clone() {
+    key = hr_lower(key.clone());
+    self_key = hr_lower(self_key.clone());
+}
+;
+    if self_key == key {
+    occupied = false;
+} else {
+    let hit = movers.get(&key).cloned().unwrap_or("".to_string());
+    if ((hit).len() as i64) > 0i64 {
+    occupied = false;
+}
+;
+}
+;
+}
+;
+    if occupied {
+    bad = true;
+}
+;
+}
+;
+}
+;
+    if bad {
+    { let __pv = (HrPlanRow { index: r.index.clone(), entry_path: r.entry_path.clone(), entry_dir: r.entry_dir.clone(), from_name: r.from_name.clone(), to_name: r.to_name.clone(), override_to: r.override_to.clone(), to_dir: r.to_dir.clone(), status: "collision".to_string(), detail: "目标已存在（未参与本次改名）".to_string(), two_phase: r.two_phase.clone(), moved: r.moved.clone(), included: r.included.clone(), size: r.size.clone(), mtime: r.mtime.clone(), diff: r.diff.clone(), }).clone(); __push(&mut out, __pv) };
+} else {
+    { let __pv = (r).clone(); __push(&mut out, __pv) };
+}
+;
+    j = __add(j, 1i64);
+}
+    return out.clone().clone().clone()
+}
+
 fn hr_cp_display(mut cp: i64) -> String {
     return format!("U+{}", (cp).__disp())
 }
@@ -5916,6 +6013,19 @@ fn hr_journal_serialize(mut j: HrJournal) -> String {
 }
 
 fn hr_journal_save(mut j: HrJournal) -> bool {
+    return __write_file(&j.path.clone(), &hr_journal_serialize(j.clone()))
+}
+
+fn hr_journal_save_atomic(mut j: HrJournal) -> bool {
+    let tmp = __strcat(&j.path.clone(), &".tmp".to_string());
+    if !(__write_file(&tmp, &hr_journal_serialize(j.clone()))) {
+    return false
+}
+;
+    if __file_rename(&tmp, &j.path.clone()) {
+    return true
+}
+;
     return __write_file(&j.path.clone(), &hr_journal_serialize(j.clone()))
 }
 
@@ -5990,38 +6100,104 @@ fn hr_exec_log_push(mut st: HrExecStats, mut line: String) -> HrExecStats {
     return st2.clone()
 }
 
-fn hr_exec_apply(mut j: HrJournal) -> Result<HrExecStats, String> {
+fn hr_exec_fold(mut p: String) -> String {
+    return hr_lower(p.clone())
+}
+
+fn hr_exec_tmp_name(mut from_path: String) -> String {
+    let mut n = 0i64;
+    while n < 1000i64 {
+    let mut cand = __strcat(&from_path, &"~hr$".to_string());
+    if n > 0i64 {
+    cand = __strcat(&from_path, &format!("~hr${}$", (n).__disp()));
+}
+;
+    if !(__file_exists(&cand)) && !(__is_dir(&cand)) {
+    return cand.clone().clone()
+}
+;
+    n = __add(n, 1i64);
+}
+    return __strcat(&from_path, &"~hr$".to_string())
+}
+
+fn hr_exec_volume(mut p: String) -> String {
+    if __len_s(&p) >= 2i64 {
+    if __substr(&p, 1i64, 2i64) == ":".to_string() {
+    return hr_lower(__substr(&p, 0i64, 2i64).clone())
+}
+;
+}
+;
+    return "".to_string()
+}
+
+fn hr_exec_same_volume(mut a: String, mut b: String) -> bool {
+    let va = hr_exec_volume(a.clone());
+    let vb = hr_exec_volume(b.clone());
+    if __len_s(&va) == 0i64 || __len_s(&vb) == 0i64 {
+    return true
+}
+;
+    return va == vb
+}
+
+fn hr_exec_row(mut r: HrJournalRow, mut status: String) -> HrJournalRow {
+    return HrJournalRow { from_path: r.from_path.clone(), to_path: r.to_path.clone(), two_phase: r.two_phase.clone(), size: r.size.clone(), mtime: r.mtime.clone(), status: status.clone(), }
+}
+
+fn hr_exec_apply(mut j: HrJournal) -> Result<HrExecOutcome, String> {
     let mut st = HrExecStats { renamed: 0i64, failed: 0i64, skipped: 0i64, two_phase: 0i64, log: "".to_string(), };
+    let mut src = __Map::new();
     let mut i = 0i64;
     while i < ((j.rows).len() as i64) {
     let r = j.rows[(i) as usize].clone().clone();
-    if r.status.clone() != "pending".to_string() {
-    i = __add(i, 1i64);
-    continue;
+    if r.status.clone() == "pending".to_string() && __file_exists(&r.from_path.clone()) {
+    src.insert(hr_exec_fold(r.from_path.clone()).clone(), ("1".to_string()).clone());
 }
 ;
+    i = __add(i, 1i64);
+}
+    let mut rows1: Vec<HrJournalRow> = Vec::new();
+    i = 0i64;
+    while i < ((j.rows).len() as i64) {
+    let r = j.rows[(i) as usize].clone().clone();
+    let mut status = r.status.clone().clone();
+    if status == "pending".to_string() {
     if !(__file_exists(&r.from_path.clone())) {
+    status = "failed".to_string();
     st.failed = __add(st.failed.clone(), 1i64);
     st = hr_exec_log_push(st.clone(), format!("[{}] 失败：源不存在 {}", (i).__disp(), (r.from_path.clone()).__disp()));
-    i = __add(i, 1i64);
-    continue;
+} else {
+    let from_f = hr_exec_fold(r.from_path.clone());
+    let to_f = hr_exec_fold(r.to_path.clone());
+    let mut blocked = false;
+    if from_f != to_f {
+    if __file_exists(&r.to_path.clone()) {
+    let hit = src.get(&to_f).cloned().unwrap_or("".to_string());
+    if ((hit).len() as i64) > 0i64 {
+    blocked = true;
 }
 ;
-    let mut ok = true;
-    if r.two_phase.clone() {
-    let tmp = __strcat(&r.from_path.clone(), &"~hr$".to_string());
-    ok = __file_rename(&r.from_path.clone(), &tmp);
-    if !(ok) {
+}
+;
+} else if r.from_path.clone() != r.to_path.clone() {
+    blocked = true;
+}
+;
+    if blocked {
+    status = "blocked".to_string();
+} else if !(hr_exec_same_volume(r.from_path.clone(), r.to_path.clone())) {
+    status = "failed".to_string();
     st.failed = __add(st.failed.clone(), 1i64);
-    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：两阶段第一步 {}", (i).__disp(), (r.from_path.clone()).__disp()));
-    i = __add(i, 1i64);
-    continue;
-}
-;
-    st.two_phase = __add(st.two_phase.clone(), 1i64);
-    ok = __file_rename(&tmp, &r.to_path.clone());
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：跨卷移动需先复制 {} → {}", (i).__disp(), (r.from_path.clone()).__disp(), (r.to_path.clone()).__disp()));
+} else if __file_exists(&r.to_path.clone()) && from_f != to_f {
+    status = "failed".to_string();
+    st.failed = __add(st.failed.clone(), 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：目标在执行期间出现，拒绝覆盖 {}", (i).__disp(), (r.to_path.clone()).__disp()));
 } else {
     let mut dst_dir = hr_dir_of2(r.to_path.clone());
+    let mut ok = true;
     if __len_s(&dst_dir) > 0i64 && !(__is_dir(&dst_dir)) {
     if !(__dir_create(&dst_dir)) {
     ok = false;
@@ -6033,19 +6209,95 @@ fn hr_exec_apply(mut j: HrJournal) -> Result<HrExecStats, String> {
     ok = __file_rename(&r.from_path.clone(), &r.to_path.clone());
 }
 ;
-}
-;
     if ok {
+    status = "done".to_string();
     st.renamed = __add(st.renamed.clone(), 1i64);
     st = hr_exec_log_push(st.clone(), format!("[{}] ✓ {} → {}", (i).__disp(), (r.from_path.clone()).__disp(), (r.to_path.clone()).__disp()));
 } else {
+    status = "failed".to_string();
     st.failed = __add(st.failed.clone(), 1i64);
     st = hr_exec_log_push(st.clone(), format!("[{}] 失败：{} → {}", (i).__disp(), (r.from_path.clone()).__disp(), (r.to_path.clone()).__disp()));
 }
 ;
+}
+;
+}
+;
+}
+;
+    rows1.push(hr_exec_row(r.clone(), status.clone()));
     i = __add(i, 1i64);
 }
-    return Ok(st.clone())
+    let mut tmp_of = __Map::new();
+    let mut rows2: Vec<HrJournalRow> = Vec::new();
+    i = 0i64;
+    while i < ((j.rows).len() as i64) {
+    let r = rows1[(i) as usize].clone().clone();
+    let mut status = r.status.clone().clone();
+    if status == "blocked".to_string() {
+    let mut dst_dir = hr_dir_of2(r.to_path.clone());
+    let mut ok = true;
+    if __len_s(&dst_dir) > 0i64 && !(__is_dir(&dst_dir)) {
+    if !(__dir_create(&dst_dir)) {
+    ok = false;
+}
+;
+}
+;
+    let mut tmp = "".to_string();
+    if ok {
+    tmp = hr_exec_tmp_name(r.from_path.clone());
+    ok = __file_rename(&r.from_path.clone(), &tmp);
+}
+;
+    if ok {
+    tmp_of.insert(format!("{}", (i).__disp()).clone(), (tmp.clone()).clone());
+    status = "staged".to_string();
+} else {
+    status = "failed".to_string();
+    st.failed = __add(st.failed.clone(), 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：暂存 {}", (i).__disp(), (r.from_path.clone()).__disp()));
+}
+;
+}
+;
+    rows2.push(hr_exec_row(r.clone(), status.clone()));
+    i = __add(i, 1i64);
+}
+    let mut rows3: Vec<HrJournalRow> = Vec::new();
+    i = 0i64;
+    while i < ((j.rows).len() as i64) {
+    let r = rows2[(i) as usize].clone().clone();
+    let mut status = r.status.clone().clone();
+    if status == "staged".to_string() {
+    let tmp = tmp_of.get(&format!("{}", (i).__disp())).cloned().unwrap_or("".to_string());
+    let mut ok = ((tmp).len() as i64) > 0i64;
+    if ok {
+    ok = __file_rename(&tmp, &r.to_path.clone());
+}
+;
+    if ok {
+    status = "done".to_string();
+    st.renamed = __add(st.renamed.clone(), 1i64);
+    st.two_phase = __add(st.two_phase.clone(), 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] ✓ {} → {}（经临时名）", (i).__disp(), (r.from_path.clone()).__disp(), (r.to_path.clone()).__disp()));
+} else {
+    if ((tmp).len() as i64) > 0i64 && __file_exists(&tmp) {
+    let _ = __file_rename(&tmp, &r.from_path.clone());
+}
+;
+    status = "failed".to_string();
+    st.failed = __add(st.failed.clone(), 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：{} → {}（已回滚）", (i).__disp(), (r.from_path.clone()).__disp(), (r.to_path.clone()).__disp()));
+}
+;
+}
+;
+    rows3.push(hr_exec_row(r.clone(), status.clone()));
+    i = __add(i, 1i64);
+}
+    let j2 = HrJournal { id: j.id.clone(), created: j.created.clone(), path: j.path.clone(), rows: rows3.clone(), };
+    return Ok(HrExecOutcome { stats: st.clone(), journal: j2.clone(), })
 }
 
 fn hr_dir_of2(mut p: String) -> String {
@@ -6066,57 +6318,91 @@ fn hr_dir_of2(mut p: String) -> String {
     return __substr(&p, 0i64, last).clone()
 }
 
-fn hr_exec_undo(mut j: HrJournal) -> Result<HrExecStats, String> {
+fn hr_exec_undo(mut j: HrJournal) -> Result<HrExecOutcome, String> {
     let mut st = HrExecStats { renamed: 0i64, failed: 0i64, skipped: 0i64, two_phase: 0i64, log: "".to_string(), };
-    let mut i = 0i64;
-    while i < ((j.rows).len() as i64) {
-    let r = j.rows[(i) as usize].clone().clone();
-    if r.status.clone() == "failed".to_string() {
-    i = __add(i, 1i64);
+    let mut out: Vec<HrJournalRow> = Vec::new();
+    let mut c = 0i64;
+    while c < ((j.rows).len() as i64) {
+    out.push(j.rows[(c) as usize].clone().clone());
+    c = __add(c, 1i64);
+}
+    let mut undo_from = __Map::new();
+    let mut undo_to = __Map::new();
+    let mut z = 0i64;
+    while z < ((j.rows).len() as i64) {
+    if j.rows[(z) as usize].clone().status.clone() == "done".to_string() {
+    undo_from.insert(hr_exec_fold(j.rows[(z) as usize].clone().from_path.clone()).clone(), ("1".to_string()).clone());
+    undo_to.insert(hr_exec_fold(j.rows[(z) as usize].clone().to_path.clone()).clone(), ("1".to_string()).clone());
+}
+;
+    z = __add(z, 1i64);
+}
+    let mut tmp_of = __Map::new();
+    let mut k = ((j.rows).len() as i64);
+    while k > 0i64 {
+    k = __sub(k, 1i64);
+    let r = j.rows[(k) as usize].clone().clone();
+    if r.status.clone() != "done".to_string() {
     continue;
 }
 ;
     if !(__file_exists(&r.to_path.clone())) {
     st.skipped = __add(st.skipped.clone(), 1i64);
-    st = hr_exec_log_push(st.clone(), format!("[{}] 跳过：目标不存在 {}", (i).__disp(), (r.to_path.clone()).__disp()));
-    i = __add(i, 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 跳过：目标不存在 {}", (k).__disp(), (r.to_path.clone()).__disp()));
     continue;
 }
 ;
     if r.size.clone() >= 0i64 {
-    let cur = __file_size(&r.to_path.clone());
-    if cur != r.size.clone() {
+    if __file_size(&r.to_path.clone()) != r.size.clone() {
     st.skipped = __add(st.skipped.clone(), 1i64);
-    st = hr_exec_log_push(st.clone(), format!("[{}] 跳过：文件已被修改（大小变化）{}", (i).__disp(), (r.to_path.clone()).__disp()));
-    i = __add(i, 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 跳过：目标已被修改（大小变化）{}", (k).__disp(), (r.to_path.clone()).__disp()));
     continue;
 }
 ;
 }
 ;
     if r.mtime.clone() >= 0i64 {
-    let cur = __file_mtime(&r.to_path.clone());
-    if cur != r.mtime.clone() {
+    if __file_mtime(&r.to_path.clone()) != r.mtime.clone() {
     st.skipped = __add(st.skipped.clone(), 1i64);
-    st = hr_exec_log_push(st.clone(), format!("[{}] 跳过：文件已被修改（时间变化）{}", (i).__disp(), (r.to_path.clone()).__disp()));
-    i = __add(i, 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 跳过：目标已被修改（时间变化）{}", (k).__disp(), (r.to_path.clone()).__disp()));
     continue;
 }
 ;
+}
+;
+    let mut from_occluded = r.from_path.clone() != r.to_path.clone() && __file_exists(&r.from_path.clone());
+    if from_occluded {
+    let fellow = undo_from.get(&hr_exec_fold(r.from_path.clone())).cloned().unwrap_or("".to_string());
+    if ((fellow).len() as i64) == 0i64 {
+    st.skipped = __add(st.skipped.clone(), 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 跳过：原位置已有其他文件 {}", (k).__disp(), (r.from_path.clone()).__disp()));
+    continue;
+}
+;
+    let tmp = hr_exec_tmp_name(r.to_path.clone());
+    if __file_rename(&r.to_path.clone(), &tmp) {
+    tmp_of.insert(format!("{}", (k).__disp()).clone(), (tmp.clone()).clone());
+    out[(k) as usize] = hr_exec_row(r.clone(), "staged".to_string());
+} else {
+    st.failed = __add(st.failed.clone(), 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：暂存 {}", (k).__disp(), (r.to_path.clone()).__disp()));
+}
+;
+    continue;
 }
 ;
     let mut ok = true;
-    if r.two_phase.clone() {
-    let tmp = __strcat(&r.to_path.clone(), &"~hr$".to_string());
+    if hr_exec_fold(r.from_path.clone()) == hr_exec_fold(r.to_path.clone()) && r.from_path.clone() != r.to_path.clone() {
+    let tmp = hr_exec_tmp_name(r.to_path.clone());
     ok = __file_rename(&r.to_path.clone(), &tmp);
-    if !(ok) {
-    st.failed = __add(st.failed.clone(), 1i64);
-    i = __add(i, 1i64);
-    continue;
+    if ok {
+    ok = __file_rename(&tmp, &r.from_path.clone());
 }
 ;
+    if ok {
     st.two_phase = __add(st.two_phase.clone(), 1i64);
-    ok = __file_rename(&tmp, &r.from_path.clone());
+}
+;
 } else {
     let mut dst_dir = hr_dir_of2(r.from_path.clone());
     if __len_s(&dst_dir) > 0i64 && !(__is_dir(&dst_dir)) {
@@ -6134,15 +6420,44 @@ fn hr_exec_undo(mut j: HrJournal) -> Result<HrExecStats, String> {
 ;
     if ok {
     st.renamed = __add(st.renamed.clone(), 1i64);
-    st = hr_exec_log_push(st.clone(), format!("[{}] ✓ 还原 {} → {}", (i).__disp(), (r.to_path.clone()).__disp(), (r.from_path.clone()).__disp()));
+    st = hr_exec_log_push(st.clone(), format!("[{}] ✓ 还原 {} → {}", (k).__disp(), (r.to_path.clone()).__disp(), (r.from_path.clone()).__disp()));
+    out[(k) as usize] = hr_exec_row(r.clone(), "undone".to_string());
 } else {
     st.failed = __add(st.failed.clone(), 1i64);
-    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：还原 {}", (i).__disp(), (r.to_path.clone()).__disp()));
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：还原 {}", (k).__disp(), (r.to_path.clone()).__disp()));
 }
 ;
-    i = __add(i, 1i64);
 }
-    return Ok(st.clone())
+    k = 0i64;
+    while k < ((j.rows).len() as i64) {
+    let r = out[(k) as usize].clone().clone();
+    if r.status.clone() == "staged".to_string() {
+    let tmp = tmp_of.get(&format!("{}", (k).__disp())).cloned().unwrap_or("".to_string());
+    let mut ok = ((tmp).len() as i64) > 0i64 && !(__file_exists(&r.from_path.clone()));
+    if ok {
+    ok = __file_rename(&tmp, &r.from_path.clone());
+}
+;
+    if ok {
+    st.renamed = __add(st.renamed.clone(), 1i64);
+    st.two_phase = __add(st.two_phase.clone(), 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] ✓ 还原 {} → {}（经临时名）", (k).__disp(), (r.to_path.clone()).__disp(), (r.from_path.clone()).__disp()));
+    out[(k) as usize] = hr_exec_row(r.clone(), "undone".to_string());
+} else {
+    if ((tmp).len() as i64) > 0i64 && __file_exists(&tmp) {
+    let _ = __file_rename(&tmp, &r.to_path.clone());
+}
+;
+    st.failed = __add(st.failed.clone(), 1i64);
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败：还原 {}（已退回）", (k).__disp(), (r.to_path.clone()).__disp()));
+}
+;
+}
+;
+    k = __add(k, 1i64);
+}
+    let j2 = HrJournal { id: j.id.clone(), created: j.created.clone(), path: j.path.clone(), rows: out.clone(), };
+    return Ok(HrExecOutcome { stats: st.clone(), journal: j2.clone(), })
 }
 
 fn hr_rules_from_val(mut arr: Vec<__Map<__Val>>) -> Vec<HrRule> {
@@ -6301,7 +6616,8 @@ return 1i64 }, };
 ;
     let st = hr_exec_apply(j.clone());
     let mut stats = HrExecStats { renamed: 0i64, failed: 0i64, skipped: 0i64, two_phase: 0i64, log: "".to_string(), };
-    match (st).clone() { Ok(s) => {  stats = s.clone(); }, Err(e) => {  println!("{}", (__strcat(&"执行错误: ".to_string(), &e)).__disp());
+    match (st).clone() { Ok(s) => {  stats = s.stats.clone().clone();
+let _ = hr_journal_save_atomic(s.journal.clone()); }, Err(e) => {  println!("{}", (__strcat(&"执行错误: ".to_string(), &e)).__disp());
 return 1i64 }, };
     println!("{}", (stats.log.clone()).__disp());
     println!("{}", (format!("—— 完成：重命名 {}，失败 {}，两阶段 {}", (stats.renamed.clone()).__disp(), (stats.failed.clone()).__disp(), (stats.two_phase.clone()).__disp())).__disp());
@@ -6348,7 +6664,8 @@ return 1i64 }, };
 ;
     let st = hr_exec_undo(j.clone());
     let mut stats = HrExecStats { renamed: 0i64, failed: 0i64, skipped: 0i64, two_phase: 0i64, log: "".to_string(), };
-    match (st).clone() { Ok(s) => {  stats = s.clone(); }, Err(e) => {  println!("{}", (__strcat(&"撤销错误: ".to_string(), &e)).__disp());
+    match (st).clone() { Ok(s) => {  stats = s.stats.clone().clone();
+let _ = hr_journal_save_atomic(s.journal.clone()); }, Err(e) => {  println!("{}", (__strcat(&"撤销错误: ".to_string(), &e)).__disp());
 return 1i64 }, };
     println!("{}", (stats.log.clone()).__disp());
     println!("{}", (format!("—— 撤销完成：还原 {}，跳过 {}，失败 {}", (stats.renamed.clone()).__disp(), (stats.skipped.clone()).__disp(), (stats.failed.clone()).__disp())).__disp());

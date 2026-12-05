@@ -188,7 +188,10 @@ fn run_case(line: String, idx: i64) -> String {
         let st = hr_exec_apply(j)
         var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
         match st {
-            Ok(s) { stats = s }
+            Ok(s) {
+                stats = s.stats
+                let _ = hr_journal_save_atomic(s.journal)
+            }
             Err(e) {
                 return f"FAIL {name}: 执行错误 {e}"
             }
@@ -238,7 +241,10 @@ fn run_case(line: String, idx: i64) -> String {
         let st2 = hr_exec_undo(jj)
         var u = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
         match st2 {
-            Ok(s) { u = s }
+            Ok(s) {
+                u = s.stats
+                let _ = hr_journal_save_atomic(s.journal)
+            }
             Err(e) {
                 return f"FAIL {name}: 撤销错误 {e}"
             }

@@ -205,6 +205,24 @@ fn entry_field(e: &Value, field: &str) -> String {
         .to_string()
 }
 
+// 每批执行的独立日志路径：%LOCALAPPDATA%\Hyacine Rename\journals\<时间戳>-<n>.jsonl
+fn next_journal_path() -> String {
+    let dir = data_dir().join("journals");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut n = 0;
+    loop {
+        let p = dir.join(format!("{}-{}.jsonl", ts, n));
+        if !p.exists() {
+            return p.to_string_lossy().into_owned();
+        }
+        n += 1;
+    }
+}
+
 // 命令分发（工作线程执行）→ 返回推给页面的 Eval 脚本
 pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
     let req: Value = serde_json::from_str(msg).ok()?;
@@ -467,6 +485,8 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
         }
         "apply" => {
             status = "应用完成".to_string();
+            // 每批一份日志（journals/<时间戳>-<序号>.jsonl），撤销针对最新批次
+            g.session.journal_path = next_journal_path();
             g.session = hr_ses_apply(g.session.clone());
             execution = Some(json!({
                 "renamed": g.session.last_renamed,

@@ -433,6 +433,9 @@ fn hr_build_plan_ov(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: St
         })
         i += 1
     }
+    // R13 目标占用检测：目标路径在磁盘上已存在，且占用者不会因本次改名腾空 → 冲突
+    rows = hr_plan_mark_occupied(rows, fs, sep, excluded)
+
     // 冲突检测：included 且非 unchanged/invalid 的行，按 (dir, 折叠名) 分组
     var keys: Vec<String> = []
     var key_rows: Vec<Vec<i64>> = []
@@ -522,6 +525,82 @@ fn hr_build_plan_ov(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: St
         g2 += 1
     }
     return rows
+}
+
+// R13 目标占用：目标路径已存在于磁盘，且占用者不会被本次改名腾空 → 冲突。
+// 放行两种情况：① 仅大小写变更（同一文件，执行期两阶段暂存）；② 占用者本身参与改名
+// 且会被移走（执行期按需暂存处理先后顺序）。
+fn hr_plan_mark_occupied(rows: Vec<HrPlanRow>, fs: HrFs, sep: String, excluded: Vec<i64>) -> Vec<HrPlanRow> {
+    // 会被腾空的源路径（参与、未排除、可执行的行）
+    var movers = Map.new()
+    var i = 0
+    while i < rows.len() {
+        let r = rows[i]
+        var is_ex = false
+        var ei = 0
+        while ei < excluded.len() {
+            if excluded[ei] == r.index {
+                is_ex = true
+            }
+            ei += 1
+        }
+        if !is_ex && r.included && r.status == "ok" {
+            var p = hr_join_path(r.entry_dir, r.from_name, sep)
+            if fs.case_insensitive {
+                p = hr_lower(p)
+            }
+            movers.set(p, "1")
+        }
+        i += 1
+    }
+    // 逐行判定，构建结果向量（参数为不可变绑定，不原地改）
+    var out: Vec<HrPlanRow> = []
+    var j = 0
+    while j < rows.len() {
+        let r = rows[j]
+        var bad = false
+        if r.status == "ok" {
+            let from_path = hr_join_path(r.entry_dir, r.from_name, sep)
+            let to_path = hr_join_path(r.to_dir, r.to_name, sep)
+            if to_path != from_path {
+                var occupied = file_exists(to_path) || is_dir(to_path)
+                if occupied {
+                    var key = to_path
+                    var self_key = from_path
+                    if fs.case_insensitive {
+                        key = hr_lower(key)
+                        self_key = hr_lower(self_key)
+                    }
+                    if self_key == key {
+                        // 仅大小写变更：同一文件，交给两阶段暂存
+                        occupied = false
+                    } else {
+                        let hit = movers.get(key).unwrap_or("")
+                        if hit.len() > 0 {
+                            // 占用者参与改名，执行期会先腾空
+                            occupied = false
+                        }
+                    }
+                }
+                if occupied {
+                    bad = true
+                }
+            }
+        }
+        if bad {
+            out.push(HrPlanRow {
+                index: r.index, entry_path: r.entry_path, entry_dir: r.entry_dir,
+                from_name: r.from_name, to_name: r.to_name, override_to: r.override_to, to_dir: r.to_dir,
+                status: "collision", detail: "目标已存在（未参与本次改名）", two_phase: r.two_phase,
+                moved: r.moved, included: r.included, size: r.size, mtime: r.mtime,
+                diff: r.diff,
+            })
+        } else {
+            out.push(r)
+        }
+        j += 1
+    }
+    return out
 }
 
 fn hr_cp_display(cp: i64) -> String {

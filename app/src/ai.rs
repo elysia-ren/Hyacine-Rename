@@ -46,8 +46,14 @@ pub fn sidecar_path() -> Option<String> {
 // deployment_config（Umber 格式：id/protocol/endpoint_url/model_id/credential_ref）与凭据
 // spawn 侧车 → 写请求 → 等待退出 → 解析恰好一个 final 行（ev/错误约定见 hrp-ai/1）
 fn spawn_final(exe: &str, req: Value) -> Result<Value, String> {
+    use std::io::Read;
     use std::io::Write;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // 超时上限：侧车卡死时不能把 dispatch 线程永久占住
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
     let text_req = req.to_string();
     let mut child = Command::new(exe)
         .stdin(Stdio::piped())
@@ -56,16 +62,38 @@ fn spawn_final(exe: &str, req: Value) -> Result<Value, String> {
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW：生成时不弹命令行窗
         .spawn()
         .map_err(|e| format!("侧车启动失败: {}", e))?;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(text_req.as_bytes())
-        .map_err(|e| format!("请求写入失败: {}", e))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待侧车失败: {}", e))?;
-    let text = String::from_utf8_lossy(&out.stdout);
+
+    // 写入请求后立即关闭 stdin（侧车读到 EOF 才会收尾）
+    if let Some(mut sin) = child.stdin.take() {
+        sin.write_all(text_req.as_bytes())
+            .map_err(|e| format!("请求写入失败: {}", e))?;
+    }
+
+    // 另行线程读 stdout，避免管道写满导致子进程阻塞
+    let mut out_pipe = child.stdout.take().ok_or("侧车 stdout 不可用")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("侧车 {} 秒无响应，已终止", TIMEOUT.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("等待侧车失败: {}", e)),
+        }
+    }
+    let stdout_buf = reader.join().unwrap_or_default();
+    let text = String::from_utf8_lossy(&stdout_buf);
     let final_line = text.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("");
     if final_line.is_empty() {
         return Err("侧车无输出".into());
@@ -127,7 +155,6 @@ pub fn generate(
     catalog_path: Option<&str>,
     round: Option<&Value>,
 ) -> Result<Vec<HrRule>, String> {
-    let mut ctx = String::from("{");
     let mut ctx = String::from("{");
     if !samples.is_empty() {
         ctx.push_str("\"sample\":[");

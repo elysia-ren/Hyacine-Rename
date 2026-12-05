@@ -1,0 +1,52 @@
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_profile;
+module hr_ruleops;
+module hr_view;
+module hr_selection;
+module hr_override;
+module hr_session;
+module hr_script;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_rules;
+module hr_csvmap;
+module hr_tokens;
+module hr_textcase;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_cli;
+
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_profile
+import hr_ruleops
+import hr_view
+import hr_selection
+import hr_override
+import hr_session
+import hr_script
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_rules
+import hr_csvmap
+import hr_tokens
+import hr_textcase
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_cli
+
+// exec_entry —— 执行安全测试入口：把命令行参数转给 hr_cli_main
+fn main() {
+    let _code = hr_cli_main(cli_args)
+}

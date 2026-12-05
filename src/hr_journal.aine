@@ -11,7 +11,7 @@ struct HrJournalRow {
     two_phase: bool
     size: i64
     mtime: i64
-    status: String   // pending / done / failed（执行期更新重写整文件）
+    status: String   // pending / staged / done / failed / undone（执行期按阶段回写整文件）
 }
 
 struct HrJournal {
@@ -58,6 +58,20 @@ fn hr_journal_serialize(j: HrJournal) -> String {
 
 // 落盘（执行前调用）
 fn hr_journal_save(j: HrJournal) -> bool {
+    return write_file(j.path, hr_journal_serialize(j))
+}
+
+
+// 原子落盘：写 .tmp 再改名，避免中途崩溃留下半份日志
+fn hr_journal_save_atomic(j: HrJournal) -> bool {
+    let tmp = j.path + ".tmp"
+    if !write_file(tmp, hr_journal_serialize(j)) {
+        return false
+    }
+    if file_rename(tmp, j.path) {
+        return true
+    }
+    // 目标被占用等情况下退回直写
     return write_file(j.path, hr_journal_serialize(j))
 }
 

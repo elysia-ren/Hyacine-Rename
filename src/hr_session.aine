@@ -182,7 +182,11 @@ fn hr_ses_apply(ses: HrSession) -> HrSession {
     let r = hr_exec_apply(j)
     var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
     match r {
-        Ok(x) { stats = x }
+        Ok(x) {
+            stats = x.stats
+            // 执行结果写回日志（逐行状态 done/failed），崩溃后可据此判断进度
+            let _ = hr_journal_save_atomic(x.journal)
+        }
         Err(e) {
             s2.last_ok = false
             s2.last_failed = -1
@@ -216,7 +220,10 @@ fn hr_ses_undo_last(ses: HrSession) -> HrSession {
     let r = hr_exec_undo(j)
     var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
     match r {
-        Ok(x) { stats = x }
+        Ok(x) {
+            stats = x.stats
+            let _ = hr_journal_save_atomic(x.journal)
+        }
         Err(e) {
             s2.last_ok = false
             s2.last_failed = -1

@@ -1,13 +1,26 @@
 // hr_exec —— 执行与撤销
-// 执行：两阶段（交换/仅大小写）+ 跨目录移动（先建目录）；失败记录不中断。
-// 撤销：先核对（存在性 + size + mtime），被改动文件只跳过绝不覆盖。
+//
+// 执行模型（乐观 + 按需暂存）：
+//   第 1 遍：能直接 rename 的行就地完成；目标被"本次也要移动的源"占用、或仅大小写变更的行
+//           记为 blocked（不付任何额外 IO）。
+//   第 2 遍：只把 blocked 行的源搬到同目录唯一临时名（源先离场，解开交换/链式依赖）。
+//   第 3 遍：临时名搬到目标；单行失败时仅回滚该行，其余保持已完成（失败局部化）。
+// 撤销：只撤 status=done 的行，按完成顺序**逆序**执行；先核对（存在性 + size + mtime +
+//       源位已空），任一项不符就跳过，绝不覆盖。
+//
+// 行状态：pending → done | failed；被依赖时经过 staged；撤销后记 undone。
 
 struct HrExecStats {
     renamed: i64
     failed: i64
     skipped: i64
-    two_phase: i64
-    log: String   // 人读明细（CLI 输出）
+    two_phase: i64   // 走临时名中转的行数（含仅大小写变更与交换）
+    log: String      // 人读明细（CLI 输出）
+}
+
+struct HrExecOutcome {
+    stats: HrExecStats
+    journal: HrJournal
 }
 
 fn hr_exec_log_push(st: HrExecStats, line: String) -> HrExecStats {
@@ -16,56 +29,196 @@ fn hr_exec_log_push(st: HrExecStats, line: String) -> HrExecStats {
     return st2
 }
 
-fn hr_exec_apply(j: HrJournal) -> Result<HrExecStats, String> {
+// 路径比较键：大小写不敏感文件系统上折叠
+fn hr_exec_fold(p: String) -> String {
+    return hr_lower(p)
+}
+
+// 同目录唯一临时名（rename 不能跨卷，临时名必须与源同目录）
+fn hr_exec_tmp_name(from_path: String) -> String {
+    var n = 0
+    while n < 1000 {
+        var cand = from_path + "~hr$"
+        if n > 0 {
+            cand = from_path + f"~hr${n}$"
+        }
+        if !file_exists(cand) && !is_dir(cand) {
+            return cand
+        }
+        n += 1
+    }
+    return from_path + "~hr$"
+}
+
+// 盘符（跨卷 rename 不可用；相对路径不判）
+fn hr_exec_volume(p: String) -> String {
+    if p.len() >= 2 {
+        if p[1..2] == ":" {
+            return hr_lower(p[0..2])
+        }
+    }
+    return ""
+}
+
+fn hr_exec_same_volume(a: String, b: String) -> bool {
+    let va = hr_exec_volume(a)
+    let vb = hr_exec_volume(b)
+    if va.len() == 0 || vb.len() == 0 {
+        return true
+    }
+    return va == vb
+}
+
+fn hr_exec_row(r: HrJournalRow, status: String) -> HrJournalRow {
+    return HrJournalRow {
+        from_path: r.from_path, to_path: r.to_path, two_phase: r.two_phase,
+        size: r.size, mtime: r.mtime, status: status,
+    }
+}
+
+fn hr_exec_apply(j: HrJournal) -> Result<HrExecOutcome, String> {
     var st = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+
+    // 源集合：参与本次执行且源仍存在的路径（折叠）→ 用于判断"占用者会不会走"
+    var src = Map.new()
     var i = 0
     while i < j.rows.len() {
         let r = j.rows[i]
-        if r.status != "pending" {
-            i += 1
-            continue
+        if r.status == "pending" && file_exists(r.from_path) {
+            src.set(hr_exec_fold(r.from_path), "1")
         }
-        if !file_exists(r.from_path) {
-            st.failed += 1
-            st = hr_exec_log_push(st, f"[{i}] 失败：源不存在 {r.from_path}")
-            i += 1
-            continue
-        }
-        var ok = true
-        if r.two_phase {
-            // 两阶段：临时名中转（保证大小写不敏感文件系统上生效）
-            let tmp = r.from_path + "~hr$"
-            ok = file_rename(r.from_path, tmp)
-            if !ok {
+        i += 1
+    }
+
+    // ── 第 1 遍：乐观执行 ──
+    var rows1: Vec<HrJournalRow> = []
+    i = 0
+    while i < j.rows.len() {
+        let r = j.rows[i]
+        var status = r.status
+        if status == "pending" {
+            if !file_exists(r.from_path) {
+                status = "failed"
                 st.failed += 1
-                st = hr_exec_log_push(st, f"[{i}] 失败：两阶段第一步 {r.from_path}")
-                i += 1
-                continue
+                st = hr_exec_log_push(st, f"[{i}] 失败：源不存在 {r.from_path}")
+            } else {
+                let from_f = hr_exec_fold(r.from_path)
+                let to_f = hr_exec_fold(r.to_path)
+                var blocked = false
+                if from_f != to_f {
+                    if file_exists(r.to_path) {
+                        let hit = src.get(to_f).unwrap_or("")
+                        if hit.len() > 0 {
+                            blocked = true   // 占用者本次会被移走：先让路
+                        }
+                    }
+                } else if r.from_path != r.to_path {
+                    blocked = true           // 仅大小写变更：同一文件，需临时名中转
+                }
+                if blocked {
+                    status = "blocked"
+                } else if !hr_exec_same_volume(r.from_path, r.to_path) {
+                    status = "failed"
+                    st.failed += 1
+                    st = hr_exec_log_push(st, f"[{i}] 失败：跨卷移动需先复制 {r.from_path} → {r.to_path}")
+                } else if file_exists(r.to_path) && from_f != to_f {
+                    // 计划期已判过占用；执行期又出现同名文件 → 拒绝覆盖（file_rename 会静默覆盖）
+                    status = "failed"
+                    st.failed += 1
+                    st = hr_exec_log_push(st, f"[{i}] 失败：目标在执行期间出现，拒绝覆盖 {r.to_path}")
+                } else {
+                    var dst_dir = hr_dir_of2(r.to_path)
+                    var ok = true
+                    if dst_dir.len() > 0 && !is_dir(dst_dir) {
+                        if !dir_create(dst_dir) {
+                            ok = false
+                        }
+                    }
+                    if ok {
+                        ok = file_rename(r.from_path, r.to_path)
+                    }
+                    if ok {
+                        status = "done"
+                        st.renamed += 1
+                        st = hr_exec_log_push(st, f"[{i}] ✓ {r.from_path} → {r.to_path}")
+                    } else {
+                        status = "failed"
+                        st.failed += 1
+                        st = hr_exec_log_push(st, f"[{i}] 失败：{r.from_path} → {r.to_path}")
+                    }
+                }
             }
-            st.two_phase += 1
-            ok = file_rename(tmp, r.to_path)
-        } else {
-            // 跨目录：先建目录
+        }
+        rows1.push(hr_exec_row(r, status))
+        i += 1
+    }
+
+    // ── 第 2 遍：只把 blocked 行的源搬到唯一临时名 ──
+    var tmp_of = Map.new()   // 行号 → 临时名
+    var rows2: Vec<HrJournalRow> = []
+    i = 0
+    while i < j.rows.len() {
+        let r = rows1[i]
+        var status = r.status
+        if status == "blocked" {
             var dst_dir = hr_dir_of2(r.to_path)
+            var ok = true
             if dst_dir.len() > 0 && !is_dir(dst_dir) {
                 if !dir_create(dst_dir) {
                     ok = false
                 }
             }
+            var tmp = ""
             if ok {
-                ok = file_rename(r.from_path, r.to_path)
+                tmp = hr_exec_tmp_name(r.from_path)
+                ok = file_rename(r.from_path, tmp)
+            }
+            if ok {
+                tmp_of.set(f"{i}", tmp)
+                status = "staged"
+            } else {
+                status = "failed"
+                st.failed += 1
+                st = hr_exec_log_push(st, f"[{i}] 失败：暂存 {r.from_path}")
             }
         }
-        if ok {
-            st.renamed += 1
-            st = hr_exec_log_push(st, f"[{i}] ✓ {r.from_path} → {r.to_path}")
-        } else {
-            st.failed += 1
-            st = hr_exec_log_push(st, f"[{i}] 失败：{r.from_path} → {r.to_path}")
-        }
+        rows2.push(hr_exec_row(r, status))
         i += 1
     }
-    return Ok(st)
+
+    // ── 第 3 遍：临时名搬到目标；单行失败只回滚该行 ──
+    var rows3: Vec<HrJournalRow> = []
+    i = 0
+    while i < j.rows.len() {
+        let r = rows2[i]
+        var status = r.status
+        if status == "staged" {
+            let tmp = tmp_of.get(f"{i}").unwrap_or("")
+            var ok = tmp.len() > 0
+            if ok {
+                ok = file_rename(tmp, r.to_path)
+            }
+            if ok {
+                status = "done"
+                st.renamed += 1
+                st.two_phase += 1
+                st = hr_exec_log_push(st, f"[{i}] ✓ {r.from_path} → {r.to_path}（经临时名）")
+            } else {
+                // 回滚：临时名退回原位，避免文件停在临时名上
+                if tmp.len() > 0 && file_exists(tmp) {
+                    let _ = file_rename(tmp, r.from_path)
+                }
+                status = "failed"
+                st.failed += 1
+                st = hr_exec_log_push(st, f"[{i}] 失败：{r.from_path} → {r.to_path}（已回滚）")
+            }
+        }
+        rows3.push(hr_exec_row(r, status))
+        i += 1
+    }
+
+    let j2 = HrJournal { id: j.id, created: j.created, path: j.path, rows: rows3 }
+    return Ok(HrExecOutcome { stats: st, journal: j2 })
 }
 
 fn hr_dir_of2(p: String) -> String {
@@ -84,52 +237,88 @@ fn hr_dir_of2(p: String) -> String {
     return p[0..last]
 }
 
-// 撤销：逐条核对后反向重命名
-fn hr_exec_undo(j: HrJournal) -> Result<HrExecStats, String> {
+// 撤销：只撤 done 的行，逆序执行；核对不通过则跳过（绝不覆盖被改过的文件）。
+// 交换/链式场景下"原位置被兄弟行占着"，先搬到临时名再落位（同样按需，不付额外 IO）。
+fn hr_exec_undo(j: HrJournal) -> Result<HrExecOutcome, String> {
     var st = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
-    var i = 0
-    while i < j.rows.len() {
-        let r = j.rows[i]
-        if r.status == "failed" {
-            i += 1
+
+    var out: Vec<HrJournalRow> = []
+    var c = 0
+    while c < j.rows.len() {
+        out.push(j.rows[c])
+        c += 1
+    }
+
+    // 待撤销集合：status=done 的行，记录其 from/to 折叠路径
+    var undo_from = Map.new()
+    var undo_to = Map.new()
+    var z = 0
+    while z < j.rows.len() {
+        if j.rows[z].status == "done" {
+            undo_from.set(hr_exec_fold(j.rows[z].from_path), "1")
+            undo_to.set(hr_exec_fold(j.rows[z].to_path), "1")
+        }
+        z += 1
+    }
+
+    // 第 1 遍：逐行核对；能直接还原则直接还原，源位被兄弟占着则先暂存
+    var tmp_of = Map.new()
+    var k = j.rows.len()
+    while k > 0 {
+        k -= 1
+        let r = j.rows[k]
+        if r.status != "done" {
             continue
         }
         if !file_exists(r.to_path) {
             st.skipped += 1
-            st = hr_exec_log_push(st, f"[{i}] 跳过：目标不存在 {r.to_path}")
-            i += 1
+            st = hr_exec_log_push(st, f"[{k}] 跳过：目标不存在 {r.to_path}")
             continue
         }
-        // 核对：size / mtime（有记录时）
         if r.size >= 0 {
-            let cur = file_size(r.to_path)
-            if cur != r.size {
+            if file_size(r.to_path) != r.size {
                 st.skipped += 1
-                st = hr_exec_log_push(st, f"[{i}] 跳过：文件已被修改（大小变化）{r.to_path}")
-                i += 1
+                st = hr_exec_log_push(st, f"[{k}] 跳过：目标已被修改（大小变化）{r.to_path}")
                 continue
             }
         }
         if r.mtime >= 0 {
-            let cur = file_mtime(r.to_path)
-            if cur != r.mtime {
+            if file_mtime(r.to_path) != r.mtime {
                 st.skipped += 1
-                st = hr_exec_log_push(st, f"[{i}] 跳过：文件已被修改（时间变化）{r.to_path}")
-                i += 1
+                st = hr_exec_log_push(st, f"[{k}] 跳过：目标已被修改（时间变化）{r.to_path}")
                 continue
             }
         }
-        var ok = true
-        if r.two_phase {
-            let tmp = r.to_path + "~hr$"
-            ok = file_rename(r.to_path, tmp)
-            if !ok {
-                st.failed += 1
-                i += 1
+        var from_occluded = r.from_path != r.to_path && file_exists(r.from_path)
+        if from_occluded {
+            let fellow = undo_from.get(hr_exec_fold(r.from_path)).unwrap_or("")
+            if fellow.len() == 0 {
+                st.skipped += 1
+                st = hr_exec_log_push(st, f"[{k}] 跳过：原位置已有其他文件 {r.from_path}")
                 continue
             }
-            st.two_phase += 1
-            ok = file_rename(tmp, r.from_path)
+            // 源位属于本次要撤销的兄弟行 → 先搬到临时名
+            let tmp = hr_exec_tmp_name(r.to_path)
+            if file_rename(r.to_path, tmp) {
+                tmp_of.set(f"{k}", tmp)
+                out[k] = hr_exec_row(r, "staged")
+            } else {
+                st.failed += 1
+                st = hr_exec_log_push(st, f"[{k}] 失败：暂存 {r.to_path}")
+            }
+            continue
+        }
+        // 直接还原（仅大小写变更仍需临时名中转）
+        var ok = true
+        if hr_exec_fold(r.from_path) == hr_exec_fold(r.to_path) && r.from_path != r.to_path {
+            let tmp = hr_exec_tmp_name(r.to_path)
+            ok = file_rename(r.to_path, tmp)
+            if ok {
+                ok = file_rename(tmp, r.from_path)
+            }
+            if ok {
+                st.two_phase += 1
+            }
         } else {
             var dst_dir = hr_dir_of2(r.from_path)
             if dst_dir.len() > 0 && !is_dir(dst_dir) {
@@ -143,12 +332,40 @@ fn hr_exec_undo(j: HrJournal) -> Result<HrExecStats, String> {
         }
         if ok {
             st.renamed += 1
-            st = hr_exec_log_push(st, f"[{i}] ✓ 还原 {r.to_path} → {r.from_path}")
+            st = hr_exec_log_push(st, f"[{k}] ✓ 还原 {r.to_path} → {r.from_path}")
+            out[k] = hr_exec_row(r, "undone")
         } else {
             st.failed += 1
-            st = hr_exec_log_push(st, f"[{i}] 失败：还原 {r.to_path}")
+            st = hr_exec_log_push(st, f"[{k}] 失败：还原 {r.to_path}")
         }
-        i += 1
     }
-    return Ok(st)
+
+    // 第 2 遍：暂存行落位（此时兄弟行已让开）；失败则退回目标位
+    k = 0
+    while k < j.rows.len() {
+        let r = out[k]
+        if r.status == "staged" {
+            let tmp = tmp_of.get(f"{k}").unwrap_or("")
+            var ok = tmp.len() > 0 && !file_exists(r.from_path)
+            if ok {
+                ok = file_rename(tmp, r.from_path)
+            }
+            if ok {
+                st.renamed += 1
+                st.two_phase += 1
+                st = hr_exec_log_push(st, f"[{k}] ✓ 还原 {r.to_path} → {r.from_path}（经临时名）")
+                out[k] = hr_exec_row(r, "undone")
+            } else {
+                if tmp.len() > 0 && file_exists(tmp) {
+                    let _ = file_rename(tmp, r.to_path)
+                }
+                st.failed += 1
+                st = hr_exec_log_push(st, f"[{k}] 失败：还原 {r.to_path}（已退回）")
+            }
+        }
+        k += 1
+    }
+
+    let j2 = HrJournal { id: j.id, created: j.created, path: j.path, rows: out }
+    return Ok(HrExecOutcome { stats: st, journal: j2 })
 }

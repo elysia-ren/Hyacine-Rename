@@ -109,6 +109,11 @@ case("r11_missing", ["zzz.txt"], [R("csv_map", {"path": "_corpus" + BS + "map1.c
 case("r11_ci", ["old.txt"], [R("csv_map", {"path": "_corpus" + BS + "map1.csv"})], [E("old.txt", "new.txt")], profile="FAT32")
 
 # ---- 校验与安全（8）----
+# ---- R13 目标占用（目标已存在，占用者不参与改名）----
+case("v_occupy_unchanged", ["a.txt", "b.txt"], [R("replace", {"find": "a", "with": "b", "all": True})],
+     [E("a.txt", "b.txt", "collision"), E("b.txt", "b.txt", "unchanged")])
+case("v_case_only_ok", ["ABC.txt"], [R("case", {"style": "lower"}, scope_ext=False)],
+     [E("ABC.txt", "abc.txt", "ok")])
 case("v_collision", ["a1.txt", "a2.txt"], [R("remove", {"what": "range", "from": 1, "to": 2}, scope_ext=False)],
      [E("a1.txt", ".txt", "collision"), E("a2.txt", ".txt", "collision")])
 case("v_reserved", ["CON1.txt"], [R("replace", {"find": "CON1", "with": "CON"})], [E("CON1.txt", "CON.txt", "reserved")])

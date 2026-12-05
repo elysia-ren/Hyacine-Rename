@@ -162,7 +162,10 @@ fn hr_cli_main(args: Vec<String>) -> i32 {
         let st = hr_exec_apply(j)
         var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
         match st {
-            Ok(s) { stats = s }
+            Ok(s) {
+                stats = s.stats
+                let _ = hr_journal_save_atomic(s.journal)
+            }
             Err(e) {
                 print("执行错误: " + e)
                 return 1
@@ -214,7 +217,10 @@ fn hr_cli_main(args: Vec<String>) -> i32 {
         let st = hr_exec_undo(j)
         var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
         match st {
-            Ok(s) { stats = s }
+            Ok(s) {
+                stats = s.stats
+                let _ = hr_journal_save_atomic(s.journal)
+            }
             Err(e) {
                 print("撤销错误: " + e)
                 return 1

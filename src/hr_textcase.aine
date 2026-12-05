@@ -1,0 +1,72 @@
+// hr_textcase —— 词拆分与大小写变换（R02 规则的实现核心）
+// 本文件不含 module 声明（入口文件用 module X; 内联 + import X 标记）——见 hr_text.aine 同款约定。
+
+
+// ---- 词拆分与大小写变换（R02 依赖；hr_text 的字符工具之上）----
+
+fn hr_is_word_cp(cp: i64) -> bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp >= 128
+}
+
+// ---- R02 大小写 ----
+
+fn hr_apply_case(s: String, style: String) -> String {
+    if style == "upper" {
+        return hr_upper(s)
+    }
+    if style == "title" {
+        var out = ""
+        // 逐词首字母大写，保留分隔符 → 对整串扫描，词首大写
+        var i = 0
+        var prev_word = false
+        while i < s.len() {
+            let cp = s.codepoint_at(i)
+            let cw = hr_is_word_cp(cp)
+            if cw && !prev_word {
+                out = out + hr_upper(s[i..i + 1])
+            } else {
+                out = out + s[i..i + 1]
+            }
+            prev_word = cw
+            i += 1
+        }
+        return out
+    }
+    if style == "sentence" {
+        if s.len() == 0 {
+            return s
+        }
+        return hr_upper(s[0..1]) + hr_lower(s[1..s.len()])
+    }
+    if style == "camel" || style == "pascal" || style == "snake" || style == "kebab" {
+        let words = hr_words(s)
+        var out = ""
+        var i = 0
+        while i < words.len() {
+            let w = hr_lower(words[i])
+            if style == "snake" {
+                if i > 0 {
+                    out = out + "_"
+                }
+                out = out + w
+            } else if style == "kebab" {
+                if i > 0 {
+                    out = out + "-"
+                }
+                out = out + w
+            } else if style == "camel" {
+                if i == 0 {
+                    out = out + w
+                } else {
+                    out = out + hr_capitalize(w)
+                }
+            } else {
+                out = out + hr_capitalize(w)
+            }
+            i += 1
+        }
+        return out
+    }
+    return hr_lower(s)
+}
+

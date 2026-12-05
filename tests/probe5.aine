@@ -1,0 +1,96 @@
+// probe5 —— UI 回调层验证（headless 直驱回调，绕过窗口）
+// 断言：ui_on_load → ui_on_apply → ui_on_undo 的完整循环经 @global 会话真实改盘并还原。
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_profile;
+module hr_ruleops;
+module hr_view;
+module hr_selection;
+module hr_override;
+module hr_script;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+module ui_format;
+module ui_actions;
+module ai_bridge;
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_profile
+import hr_ruleops
+import hr_view
+import hr_selection
+import hr_override
+import hr_script
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+import ui_format
+import ui_actions
+import ai_bridge
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+fn main() {
+    // 沙箱
+    let root = "_ui_runs\\ui_" + f"{now_ms()}"
+    dir_create(root)
+    write_file(root + "\\IMG_9.jpg", "x")
+    // UI 层的会话 @global 指向沙箱 + 日志在扫描根之外；路径经测试接缝注入
+    g_ses = hr_session_new("NTFS", "\\", "_ui_runs\\j_" + f"{now_ms()}" + ".jsonl")
+    var rules: Vec<HrRule> = []
+    var body = Map.new()
+    body.set("find", "IMG_")
+    body.set("with", "p_")
+    body.set("all", true)
+    rules.push(HrRule { id: "r", kind: "replace", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: body })
+    g_ses = hr_ses_set_rules(g_ses, rules)
+    g_path_override = root
+    // 回调：加载 → 应用 → 撤销
+    ui_on_load()
+    let c_after_load = hr_ses_counts(g_ses.rows)
+    if c_after_load.ok != 1 {
+        print(f"FAIL 加载: ok={c_after_load.ok}")
+        return
+    }
+    ui_on_apply()
+    if !file_exists(root + "\\p_9.jpg") {
+        print("FAIL 应用后 p_9.jpg 不存在")
+        return
+    }
+    ui_on_undo()
+    if !file_exists(root + "\\IMG_9.jpg") || file_exists(root + "\\p_9.jpg") {
+        print("FAIL 撤销后未还原")
+        return
+    }
+    print("PASS ui 回调闭环：加载→应用→撤销（3 断言）")
+}

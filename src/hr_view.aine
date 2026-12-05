@@ -1,0 +1,167 @@
+// hr_view —— P2 视图/筛选：状态/目录前缀/扩展名/搜索四维组合；命名视图可保存
+// 视图只改「可见行集合」，不改数据、不改排除集；纯函数。
+
+struct HrView {
+    name: String
+    statuses: Vec<String>      // 空 = 全部状态
+    dir_prefixes: Vec<String>  // 空 = 全部目录
+    exts: Vec<String>          // 空 = 全部扩展名（无扩展名条目按 "" 匹配）
+    search: String             // 子串（大小写无关），空 = 不过滤
+}
+
+fn hr_view_all() -> HrView {
+    return HrView { name: "全部", statuses: [], dir_prefixes: [], exts: [], search: "" }
+}
+
+fn hr_view_in_list(views: Vec<HrView>, vname: String) -> bool {
+    var i = 0
+    while i < views.len() {
+        if views[i].name == vname {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hr_view_get(views: Vec<HrView>, vname: String) -> HrView {
+    var i = 0
+    while i < views.len() {
+        if views[i].name == vname {
+            return views[i]
+        }
+        i += 1
+    }
+    return hr_view_all()
+}
+
+// 保存（存在则覆盖）/ 删除命名视图；返回新列表
+fn hr_view_save(views: Vec<HrView>, v: HrView) -> Vec<HrView> {
+    var out: Vec<HrView> = []
+    var replaced = false
+    var i = 0
+    while i < views.len() {
+        if views[i].name == v.name {
+            out.push(v)
+            replaced = true
+        } else {
+            out.push(views[i])
+        }
+        i += 1
+    }
+    if !replaced {
+        out.push(v)
+    }
+    return out
+}
+
+fn hr_view_remove(views: Vec<HrView>, vname: String) -> Vec<HrView> {
+    var out: Vec<HrView> = []
+    var i = 0
+    while i < views.len() {
+        if views[i].name != vname {
+            out.push(views[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+// 单行是否可见
+fn hr_view_row_visible(v: HrView, row: HrPlanRow, ci: bool) -> bool {
+    // 状态
+    if v.statuses.len() > 0 {
+        var hit_st = false
+        var j = 0
+        while j < v.statuses.len() {
+            if v.statuses[j] == row.status {
+                hit_st = true
+            }
+            j += 1
+        }
+        if !hit_st {
+            return false
+        }
+    }
+    // 目录前缀
+    if v.dir_prefixes.len() > 0 {
+        var hit_dir = false
+        var j2 = 0
+        while j2 < v.dir_prefixes.len() {
+            let pre = v.dir_prefixes[j2]
+            if pre.len() > 0 && row.entry_dir.len() >= pre.len() && row.entry_dir[0..pre.len()] == pre {
+                hit_dir = true
+            }
+            j2 += 1
+        }
+        if !hit_dir {
+            return false
+        }
+    }
+    // 扩展名
+    if v.exts.len() > 0 {
+        let sp = hr_split_name(row.from_name)
+        var hit_ext = false
+        var j3 = 0
+        while j3 < v.exts.len() {
+            let e = hr_lower(v.exts[j3])
+            let se = hr_lower(sp.ext)
+            if e == se || (se.len() == 0 && e == "-") {
+                hit_ext = true
+            }
+            j3 += 1
+        }
+        if !hit_ext {
+            return false
+        }
+    }
+    // 搜索（from/to 子串，大小写无关）
+    if v.search.len() > 0 {
+        if !hr_eq_ci_row(row.from_name, row.to_name, v.search) {
+            return false
+        }
+    }
+    return true
+}
+
+fn hr_eq_ci_row(a: String, b: String, q: String) -> bool {
+    return hr_contains_ci(a, q) || hr_contains_ci(b, q)
+}
+
+fn hr_contains_ci(s: String, q: String) -> bool {
+    if q.len() == 0 {
+        return true
+    }
+    if q.len() > s.len() {
+        return false
+    }
+    var i = 0
+    while i + q.len() <= s.len() {
+        var hit = true
+        var j = 0
+        while j < q.len() {
+            if hr_fold_cp(s[i + j..i + j + 1].codepoint_at(0)) != hr_fold_cp(q[j..j + 1].codepoint_at(0)) {
+                hit = false
+            }
+            j += 1
+        }
+        if hit {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// 可见行索引集合
+fn hr_view_visible(rows: Vec<HrPlanRow>, v: HrView, ci: bool) -> Vec<i64> {
+    var out: Vec<i64> = []
+    var i = 0
+    while i < rows.len() {
+        if hr_view_row_visible(v, rows[i], ci) {
+            out.push(rows[i].index)
+        }
+        i += 1
+    }
+    return out
+}

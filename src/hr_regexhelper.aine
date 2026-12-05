@@ -1,0 +1,99 @@
+// hr_regexhelper —— 正则助手（P4 三层方案的 L1/L2 核心）
+// L1 图形条件构造器：结构化条件 → regexlite 模式（全部可逆编译，用户可查看等价正则）；
+// L2 常用模式库：内置高频模式表。L3（原生正则 + 实时测试）= regexlite 本体。
+
+// ---- L1 图形条件 → 模式 ----
+
+// 条件结构（UI 下拉+输入框的载荷）
+// kind: prefix / suffix / contains / not_contains / digits_head / digits_tail / spaces_run
+struct HrL1Cond {
+    kind: String
+    text: String
+}
+
+// 单条件编译（text 内的元字符转义）
+fn hr_l1_compile_cond(c: HrL1Cond) -> Result<String, String> {
+    if c.kind == "prefix" {
+        return Ok("^" + hr_escape_re(c.text))
+    }
+    if c.kind == "suffix" {
+        return Ok(hr_escape_re(c.text) + "$")
+    }
+    if c.kind == "contains" {
+        return Ok(hr_escape_re(c.text))
+    }
+    if c.kind == "not_contains" {
+        // 语义为「断言不出现」→ 用否定字符类表达不完整；M4 编译为负向查立的近似：
+        // 生成独立校验条件（不生成模式），由调用方对结果做 contains 反查
+        return Ok("")
+    }
+    if c.kind == "digits_head" {
+        return Ok("^\\d+")
+    }
+    if c.kind == "digits_tail" {
+        return Ok("\\d+$")
+    }
+    if c.kind == "spaces_run" {
+        return Ok(" {2,}")
+    }
+    return Err("未知条件类型: " + c.kind)
+}
+
+// 多条件 AND → 顺序拼接（每个条件带各自锚点；同向锚点去重）
+fn hr_l1_compile(conds: Vec<HrL1Cond>) -> Result<String, String> {
+    var out = ""
+    var i = 0
+    while i < conds.len() {
+        let c = hr_l1_compile_cond(conds[i])
+        match c {
+            Ok(p) {
+                if p.len() == 0 {
+                    // not_contains 等「不生成模式」的条件由调用方另行处理
+                    i += 1
+                    continue
+                }
+                out = out + p
+            }
+            Err(e) {
+                return Err(e)
+            }
+        }
+        i += 1
+    }
+    // 同向锚点去重（^A^B → ^AB；$A$$B → $AB 之类的拼接残渣清理）
+    out = hr_replace_all(out, "^^", "^")
+    out = hr_replace_all(out, "$$", "$")
+    if out.len() == 0 {
+        return Err("无有效条件")
+    }
+    return Ok(out)
+}
+
+// not_contains 的校验函数（不生成模式，直接子串反查）
+fn hr_l1_not_contains_ok(s: String, text: String) -> bool {
+    return !s.contains(text)
+}
+
+// ---- L2 常用模式库 ----
+// 返回 (name, pattern, hint) 三元组列表（用三个平行数组规避元组）
+
+struct HrPattern {
+    name: String
+    pattern: String
+    hint: String
+}
+
+fn hr_regex_library() -> Vec<HrPattern> {
+    var lib: Vec<HrPattern> = []
+    lib.push(HrPattern { name: "去掉前缀 IMG_", pattern: "^IMG_", hint: "配合替换为空即删除前缀" })
+    lib.push(HrPattern { name: "去掉后缀（备份）", pattern: "(_bak|\\\\.bak)$", hint: "删除 _bak/.bak 后缀" })
+    lib.push(HrPattern { name: "括号内容", pattern: "\\\\([^\\\\)]*\\\\)", hint: "匹配 (…) 全角或半角括号内容改写为半角组" })
+    lib.push(HrPattern { name: "连串空格", pattern: " {2,}", hint: "配合替换为单空格" })
+    lib.push(HrPattern { name: "序号 IMG_123", pattern: "^IMG_\\\\d+$", hint: "相机原始命名" })
+    lib.push(HrPattern { name: "日期前缀 20240101", pattern: "^\\\\d{8}", hint: "yyyyMMdd 形式的日期前缀" })
+    lib.push(HrPattern { name: "时间戳 20240101_0930", pattern: "^\\\\d{8}_\\\\d{4}", hint: "日期_时间 形式" })
+    lib.push(HrPattern { name: "剧集 S01E02", pattern: "^S\\\\d{2}E\\\\d{2}", hint: "美剧标准命名" })
+    lib.push(HrPattern { name: "结尾副本 (2)", pattern: "\\\\\\((\\\\d+)\\\\)\\\\.[a-z0-9]+$", hint: "浏览器重复下载命名" })
+    lib.push(HrPattern { name: "全大写文件名", pattern: "^[A-Z0-9_]+$", hint: "识别全大写命名" })
+    return lib
+}

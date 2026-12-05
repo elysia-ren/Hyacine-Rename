@@ -1,0 +1,49 @@
+// hr_csvmap —— CSV 映射表加载（R11）
+// 本文件不含 module 声明（入口文件用 module X; 内联 + import X 标记）——见 hr_text.aine 同款约定。
+
+
+// ---- CSV 映射（R11）----
+
+struct HrCsvMap {
+    keys: Vec<String>
+    values: Vec<String>
+}
+
+fn hr_load_csv_map(path: String) -> Result<HrCsvMap, String> {
+    let content = read_file(path)
+    if content.len() >= 17 && content[0..17] == "[read_file error:" {
+        return Err("CSV 文件无法读取: " + path)
+    }
+    var keys: Vec<String> = []
+    var values: Vec<String> = []
+    var line_start = 0
+    var i = 0
+    while i <= content.len() {
+        let at_end = i == content.len()
+        if at_end || content[i..i + 1] == "\n" {
+            var line = content[line_start..i]
+            // 去掉 /
+            if line.len() > 0 && line[line.len() - 1..line.len()] == "\r" {
+                line = line[0..line.len() - 1]
+            }
+            if line.len() > 0 {
+                var comma = -1
+                var j = 0
+                while j < line.len() {
+                    if line[j..j + 1] == "," {
+                        comma = j
+                    }
+                    j += 1
+                }
+                if comma >= 0 {
+                    keys.push(line[0..comma])
+                    values.push(line[comma + 1..line.len()])
+                }
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    return Ok(HrCsvMap { keys: keys, values: values })
+}
+

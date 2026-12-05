@@ -1,0 +1,154 @@
+// hr_exec —— 执行与撤销
+// 执行：两阶段（交换/仅大小写）+ 跨目录移动（先建目录）；失败记录不中断。
+// 撤销：先核对（存在性 + size + mtime），被改动文件只跳过绝不覆盖。
+
+struct HrExecStats {
+    renamed: i64
+    failed: i64
+    skipped: i64
+    two_phase: i64
+    log: String   // 人读明细（CLI 输出）
+}
+
+fn hr_exec_log_push(st: HrExecStats, line: String) -> HrExecStats {
+    var st2 = st
+    st2.log = st2.log + line + "\n"
+    return st2
+}
+
+fn hr_exec_apply(j: HrJournal) -> Result<HrExecStats, String> {
+    var st = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+    var i = 0
+    while i < j.rows.len() {
+        let r = j.rows[i]
+        if r.status != "pending" {
+            i += 1
+            continue
+        }
+        if !file_exists(r.from_path) {
+            st.failed += 1
+            st = hr_exec_log_push(st, f"[{i}] 失败：源不存在 {r.from_path}")
+            i += 1
+            continue
+        }
+        var ok = true
+        if r.two_phase {
+            // 两阶段：临时名中转（保证大小写不敏感文件系统上生效）
+            let tmp = r.from_path + "~hr$"
+            ok = file_rename(r.from_path, tmp)
+            if !ok {
+                st.failed += 1
+                st = hr_exec_log_push(st, f"[{i}] 失败：两阶段第一步 {r.from_path}")
+                i += 1
+                continue
+            }
+            st.two_phase += 1
+            ok = file_rename(tmp, r.to_path)
+        } else {
+            // 跨目录：先建目录
+            var dst_dir = hr_dir_of2(r.to_path)
+            if dst_dir.len() > 0 && !is_dir(dst_dir) {
+                if !dir_create(dst_dir) {
+                    ok = false
+                }
+            }
+            if ok {
+                ok = file_rename(r.from_path, r.to_path)
+            }
+        }
+        if ok {
+            st.renamed += 1
+            st = hr_exec_log_push(st, f"[{i}] ✓ {r.from_path} → {r.to_path}")
+        } else {
+            st.failed += 1
+            st = hr_exec_log_push(st, f"[{i}] 失败：{r.from_path} → {r.to_path}")
+        }
+        i += 1
+    }
+    return Ok(st)
+}
+
+fn hr_dir_of2(p: String) -> String {
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        let c = p[i..i + 1]
+        if c == "/" || c == "\\" {
+            last = i
+        }
+        i += 1
+    }
+    if last < 0 {
+        return ""
+    }
+    return p[0..last]
+}
+
+// 撤销：逐条核对后反向重命名
+fn hr_exec_undo(j: HrJournal) -> Result<HrExecStats, String> {
+    var st = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+    var i = 0
+    while i < j.rows.len() {
+        let r = j.rows[i]
+        if r.status == "failed" {
+            i += 1
+            continue
+        }
+        if !file_exists(r.to_path) {
+            st.skipped += 1
+            st = hr_exec_log_push(st, f"[{i}] 跳过：目标不存在 {r.to_path}")
+            i += 1
+            continue
+        }
+        // 核对：size / mtime（有记录时）
+        if r.size >= 0 {
+            let cur = file_size(r.to_path)
+            if cur != r.size {
+                st.skipped += 1
+                st = hr_exec_log_push(st, f"[{i}] 跳过：文件已被修改（大小变化）{r.to_path}")
+                i += 1
+                continue
+            }
+        }
+        if r.mtime >= 0 {
+            let cur = file_mtime(r.to_path)
+            if cur != r.mtime {
+                st.skipped += 1
+                st = hr_exec_log_push(st, f"[{i}] 跳过：文件已被修改（时间变化）{r.to_path}")
+                i += 1
+                continue
+            }
+        }
+        var ok = true
+        if r.two_phase {
+            let tmp = r.to_path + "~hr$"
+            ok = file_rename(r.to_path, tmp)
+            if !ok {
+                st.failed += 1
+                i += 1
+                continue
+            }
+            st.two_phase += 1
+            ok = file_rename(tmp, r.from_path)
+        } else {
+            var dst_dir = hr_dir_of2(r.from_path)
+            if dst_dir.len() > 0 && !is_dir(dst_dir) {
+                if !dir_create(dst_dir) {
+                    ok = false
+                }
+            }
+            if ok {
+                ok = file_rename(r.to_path, r.from_path)
+            }
+        }
+        if ok {
+            st.renamed += 1
+            st = hr_exec_log_push(st, f"[{i}] ✓ 还原 {r.to_path} → {r.from_path}")
+        } else {
+            st.failed += 1
+            st = hr_exec_log_push(st, f"[{i}] 失败：还原 {r.to_path}")
+        }
+        i += 1
+    }
+    return Ok(st)
+}

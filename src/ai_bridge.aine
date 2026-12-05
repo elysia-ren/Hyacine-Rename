@@ -1,0 +1,119 @@
+// ai_bridge —— AI 助手薄壳（D-11）：spawn 侧车 + hrp-ai/1 行 JSON 收发
+// 单一职责：请求构造、子进程调用、终结行解析；不做提示词、不做流式逻辑。
+// 协议细节（delta 聚合、凭据、终结语义）全部在 Rust 侧车 hyacine-ai.exe 内。
+
+// 构造 generate 请求行
+fn hr_ai_request(target: String, nl: String, samples: Vec<String>, exts: Vec<String>, id: i64) -> String {
+    var req = "{\"id\":" + f"{id}" + ",\"op\":\"generate\",\"target\":\"" + target + "\",\"nl\":\"" + hr_json_escape(nl) + "\""
+    // 样例与扩展名数组
+    req = req + ",\"context\":{"
+    if samples.len() > 0 {
+        req = req + "\"sample\":["
+        var i = 0
+        while i < samples.len() {
+            if i > 0 {
+                req = req + ","
+            }
+            req = req + "\"" + hr_json_escape(samples[i]) + "\""
+            i += 1
+        }
+        req = req + "]"
+    }
+    if exts.len() > 0 {
+        if samples.len() > 0 {
+            req = req + ","
+        }
+        req = req + "\"exts\":["
+        var j = 0
+        while j < exts.len() {
+            if j > 0 {
+                req = req + ","
+            }
+            req = req + "\"" + hr_json_escape(exts[j]) + "\""
+            j += 1
+        }
+        req = req + "]"
+    }
+    req = req + "}}"
+    return req
+}
+
+struct HrAiResult {
+    ok: bool          // true = final 有 payload；false = error
+    payload: Map      // final 的 payload（rules/code/raw...）
+    error: String     // NOT_CONFIGURED / 生成失败等
+    not_configured: bool
+}
+
+// 调用侧车：请求 → stdout 多行 → 取恰好一个 final；delta 行忽略（M4.5 不流式上 UI）
+fn hr_ai_call(sidecar_exe: String, request_line: String) -> HrAiResult {
+    var args: Vec<String> = []
+    let r = proc_run(sidecar_exe, args, request_line)
+    let exit = hr_parse_int(f"{r.get("exit").unwrap_or("0")}")
+    let out = f"{r.get("stdout").unwrap_or("")}"
+    // 从 stdout 取最后一行非空内容
+    var final_line = ""
+    var line_start = 0
+    var i = 0
+    while i <= out.len() {
+        let at_end = i == out.len()
+        if at_end || out[i..i + 1] == "\n" {
+            var line = out[line_start..i]
+            if line.len() > 0 && line[line.len() - 1..line.len()] == "\n" {
+                line = line[0..line.len() - 1]
+            }
+            if line.len() > 0 {
+                final_line = line
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    var out2 = HrAiResult { ok: false, payload: Map.new(), error: "", not_configured: false }
+    if final_line.len() == 0 {
+        out2.error = "侧车无输出（退出码 " + f"{exit}" + "）"
+        return out2
+    }
+    let obj = json_decode(final_line)
+    let ev = f"{obj.get("ev").unwrap_or("")}"
+    if ev != "final" {
+        out2.error = "侧车未交付终结事件"
+        return out2
+    }
+    let err = f"{obj.get("error").unwrap_or("")}"
+    if err.len() > 0 {
+        out2.error = err
+        if err.contains("NOT_CONFIGURED") {
+            out2.not_configured = true
+        }
+        let partial = f"{obj.get("partial").unwrap_or("")}"
+        if partial.len() > 0 {
+            out2.payload = Map.new()
+            out2.payload.set("partial", partial)
+        }
+        return out2
+    }
+    let pl = obj.get("payload").unwrap_or(Map.new())
+    var pm = Map.new()
+    pm = pl
+    // JSON null 归一：侧车对空产物发 "rules":null / "code":null —— get 取出双重包装
+    // （显示 "Some(None)"），直接落注解槽 = 契约不符；删键让调用方 unwrap_or 走缺省
+    if f"{pm.get("rules")}" == "Some(None)" {
+        pm.remove("rules")
+    }
+    if f"{pm.get("code")}" == "Some(None)" {
+        pm.remove("code")
+    }
+    out2.ok = true
+    out2.payload = pm
+    return out2
+}
+
+// UI 侧组装 generate 请求（target 固定 rules）；demo = 测试接缝：走 Umber 内置假流，无凭据连通性验证
+fn hr_ai_build_request(nl: String, samples: Vec<String>, demo: bool) -> String {
+    let req = hr_ai_request("rules", nl, samples, [], 1)
+    if !demo {
+        return req
+    }
+    return "{\"demo\":true," + req[1..req.len()]
+}

@@ -1,0 +1,253 @@
+// hr_text —— 字符串基础工具（Hyacine Rename 引擎）
+// Aine 字符串按字符索引（UTF-8）；本模块补齐标准库缺口：
+// ASCII 大小写折叠、UTF-8 字节长度、补零、正则转义、全文替换。
+// （约定：module 声明写在入口文件，本文件只提供顶层项——扁平注册）
+
+// ---- 大小写折叠（ASCII 语义；非 ASCII 原样，文件名场景正确）----
+// Aine 无码点→字符内建，折叠用「双字母表查表」实现。
+
+fn hr_lower_alphabet() -> String {
+    return "abcdefghijklmnopqrstuvwxyz"
+}
+
+fn hr_upper_alphabet() -> String {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+}
+
+fn hr_change_case(s: String, upper: bool) -> String {
+    let lower_ab = hr_lower_alphabet()
+    let upper_ab = hr_upper_alphabet()
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        let c = s[i..i + 1]
+        let cp = s.codepoint_at(i)
+        var mapped = c
+        if upper && cp >= 97 && cp <= 122 {
+            mapped = upper_ab[cp - 97..cp - 96]
+        }
+        if !upper && cp >= 65 && cp <= 90 {
+            mapped = lower_ab[cp - 65..cp - 64]
+        }
+        out = out + mapped
+        i += 1
+    }
+    return out
+}
+
+fn hr_lower(s: String) -> String {
+    return hr_change_case(s, false)
+}
+
+fn hr_upper(s: String) -> String {
+    return hr_change_case(s, true)
+}
+
+// 大小写无关相等（ASCII 折叠 + 码点相等；仅比较，不产出字符）
+fn hr_fold_cp(cp: i64) -> i64 {
+    if cp >= 65 && cp <= 90 {
+        return cp + 32
+    }
+    return cp
+}
+
+fn hr_eq_ci(a: String, b: String) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i = 0
+    while i < a.len() {
+        if hr_fold_cp(a.codepoint_at(i)) != hr_fold_cp(b.codepoint_at(i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// ---- UTF-8 字节长度（ext4 名称上限 255 字节的计量单位）----
+
+fn hr_cp_utf8_width(cp: i64) -> i64 {
+    if cp < 0 {
+        return 0
+    }
+    if cp < 0x80 {
+        return 1
+    }
+    if cp < 0x800 {
+        return 2
+    }
+    if cp < 0x10000 {
+        return 3
+    }
+    return 4
+}
+
+fn hr_utf8_len(s: String) -> i64 {
+    var n = 0
+    var i = 0
+    while i < s.len() {
+        n += hr_cp_utf8_width(s.codepoint_at(i))
+        i += 1
+    }
+    return n
+}
+
+// ---- 重复 / 补零 ----
+
+fn hr_repeat(s: String, n: i64) -> String {
+    var out = ""
+    var i = 0
+    while i < n {
+        out = out + s
+        i += 1
+    }
+    return out
+}
+
+// 十进制整数 → 零填充到 width 位（超宽则原样位数）
+fn hr_pad_int(n: i64, width: i64) -> String {
+    var v = n
+    if v < 0 {
+        v = 0
+    }
+    var digits = ""
+    if v == 0 {
+        digits = "0"
+    }
+    while v > 0 {
+        digits = f"{v % 10}" + digits
+        v = v / 10
+    }
+    while digits.len() < width {
+        digits = "0" + digits
+    }
+    return digits
+}
+
+// ---- 全文替换（纯文本；find 为空返回原文）----
+
+// 字节序列（read_bytes 产物）→ ASCII/NUL 截断字符串（EXIF/ID3 提供器共用）
+fn hr_b_ascii(b: Vec<i64>, off: i64, count: i64) -> String {
+    var out = ""
+    var i = 0
+    while i < count && off + i < b.len() {
+        let by = b[off + i]
+        if by <= 0 {
+            break
+        }
+        var one: Vec<i64> = []
+        one.push(by)
+        out = out + bytes_to_string(one)
+        i += 1
+    }
+    return out
+}
+
+fn hr_replace_all(s: String, find: String, with: String) -> String {
+    if find.len() == 0 {
+        return s
+    }
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        if i + find.len() <= s.len() && s[i..i + find.len()] == find {
+            out = out + with
+            i += find.len()
+        } else {
+            out = out + s[i..i + 1]
+            i += 1
+        }
+    }
+    return out
+}
+
+// 首次替换（all=false 路径）；无匹配返回原文
+fn hr_replace_first(s: String, find: String, with: String) -> String {
+    if find.len() == 0 {
+        return s
+    }
+    var i = 0
+    while i + find.len() <= s.len() {
+        if s[i..i + find.len()] == find {
+            return s[0..i] + with + s[i + find.len()..s.len()]
+        }
+        i += 1
+    }
+    return s
+}
+
+// ---- 正则元字符转义（L1 图形构造器与纯文本→正则桥接用）----
+
+fn hr_is_re_meta(c: String) -> bool {
+    return c == "\\" || c == "^" || c == "$" || c == "." || c == "|" || c == "?" || c == "*" || c == "+" || c == "(" || c == ")" || c == "[" || c == "]" || c == "{"
+}
+
+fn hr_escape_re(s: String) -> String {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        let c = s[i..i + 1]
+        if hr_is_re_meta(c) {
+            out = out + "\\" + c
+        } else {
+            out = out + c
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---- 名称拆分（stem/ext；ext 不含点；无点 → ext=""）----
+
+struct HrSplitName {
+    stem: String
+    ext: String
+}
+
+fn hr_split_name(name: String) -> HrSplitName {
+    var dot = -1
+    var i = 0
+    while i < name.len() {
+        if name[i..i + 1] == "." {
+            dot = i
+        }
+        i += 1
+    }
+    if dot <= 0 {
+        // 无点或点在首位（.git 这类视为无扩展名）
+        return HrSplitName { stem: name, ext: "" }
+    }
+    return HrSplitName { stem: name[0..dot], ext: name[dot + 1..name.len()] }
+}
+
+// ---- 简单整数解析（失败返回 -1，绝不 panic）----
+
+fn hr_parse_int(s: String) -> i64 {
+    if s.len() == 0 {
+        return -1
+    }
+    var start = 0
+    var neg = false
+    if s[0..1] == "-" {
+        neg = true
+        start = 1
+    }
+    if start >= s.len() {
+        return -1
+    }
+    var v = 0
+    var i = start
+    while i < s.len() {
+        let cp = s.codepoint_at(i)
+        if cp < 48 || cp > 57 {
+            return -1
+        }
+        v = v * 10 + (cp - 48)
+        i += 1
+    }
+    if neg {
+        return -v
+    }
+    return v
+}

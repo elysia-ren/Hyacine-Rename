@@ -1,0 +1,12 @@
+[package]
+name = "umber-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Model intelligence contract types: identity, deployment, capability, evidence, resolver"
+
+[dependencies]
+umber-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

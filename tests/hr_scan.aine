@@ -1,0 +1,140 @@
+// hr_scan —— 目录递归扫描（Hyacine Rename 引擎）
+// 基于 file_list/is_dir 内建的深度优先遍历；排序键、深度、隐藏文件、目录包含
+// 由 ScanOptions 描述；产出 ScannedEntry 列表（引擎规划输入）。
+
+struct HrScanOptions {
+    recursive: bool
+    max_depth: i64        // -1 = 不限（recursive=false 时忽略）
+    include_files: bool   // 文件参与重命名
+    include_dirs: bool    // 目录本身参与重命名
+    include_hidden: bool  // 点/隐藏属性文件（以 . 开头判定）
+}
+
+struct HrEntry {
+    path: String    // 完整路径（dir + 名称）
+    dir: String     // 所在目录
+    name: String    // 文件名（含扩展名）
+    stem: String
+    ext: String     // 不含点
+    is_dir: bool
+    size: i64       // 目录为 -1
+    mtime: i64      // 目录为 -1
+}
+
+fn hr_scan_default_options() -> HrScanOptions {
+    return HrScanOptions { recursive: false, max_depth: -1, include_files: true, include_dirs: false, include_hidden: false }
+}
+
+// 路径连接（目标分隔符：Windows '\\'，由调用方传 sep）
+fn hr_join_path(dir: String, name: String, sep: String) -> String {
+    if dir.len() == 0 {
+        return name
+    }
+    let last = dir[dir.len() - 1..dir.len()]
+    if last == "/" || last == "\\" {
+        return dir + name
+    }
+    return dir + sep + name
+}
+
+// 基础条目构造
+fn hr_make_entry(dir: String, name: String, sep: String) -> HrEntry {
+    let path = hr_join_path(dir, name, sep)
+    let sp = hr_split_name(name)
+    var isdir = is_dir(path)
+    var size = -1
+    var mtime = -1
+    if !isdir {
+        size = file_size(path)
+        mtime = file_mtime(path)
+    }
+    return HrEntry { path: path, dir: dir, name: name, stem: sp.stem, ext: sp.ext, is_dir: isdir, size: size, mtime: mtime }
+}
+
+fn hr_is_hidden(name: String) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    return name[0..1] == "."
+}
+
+// 递归扫描：结果追加进 out（值语义：返回新列表）
+fn hr_scan_dir(out: Vec<HrEntry>, dir: String, opt: HrScanOptions, sep: String, depth: i64) -> Vec<HrEntry> {
+    var acc = out
+    let names = file_list(dir)
+    var i = 0
+    while i < names.len() {
+        let nm = names[i]
+        if !opt.include_hidden && hr_is_hidden(nm) {
+            i += 1
+            continue
+        }
+        let e = hr_make_entry(dir, nm, sep)
+        if e.is_dir {
+            // 目录本身：按选项决定是否参与
+            if opt.include_dirs {
+                acc.push(e)
+            }
+            // 递归
+            if opt.recursive && (opt.max_depth < 0 || depth + 1 <= opt.max_depth) {
+                acc = hr_scan_dir(acc, e.path, opt, sep, depth + 1)
+            }
+        } else {
+            if opt.include_files {
+                acc.push(e)
+            }
+        }
+        i += 1
+    }
+    return acc
+}
+
+// 入口：扫描多个根（根自身若是文件直接纳入）
+fn hr_scan_roots(roots: Vec<String>, opt: HrScanOptions, sep: String) -> Vec<HrEntry> {
+    var acc: Vec<HrEntry> = []
+    var i = 0
+    while i < roots.len() {
+        let root = roots[i]
+        if is_dir(root) {
+            // 根目录本身不参与改名（用户选的是容器），扫描其内容
+            acc = hr_scan_dir(acc, root, opt, sep, 0)
+        } else {
+            if file_exists(root) {
+                let d = hr_dir_of(root, sep)
+                let nm = hr_base_of(root, sep)
+                acc.push(hr_make_entry(d, nm, sep))
+            }
+        }
+        i += 1
+    }
+    return acc
+}
+
+fn hr_dir_of(p: String, sep: String) -> String {
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        let c = p[i..i + 1]
+        if c == "/" || c == "\\" {
+            last = i
+        }
+        i += 1
+    }
+    if last < 0 {
+        return ""
+    }
+    return p[0..last]
+}
+
+fn hr_base_of(p: String, sep: String) -> String {
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        let c = p[i..i + 1]
+        if c == "/" || c == "\\" {
+            last = i
+        }
+        i += 1
+    }
+    return p[last + 1..p.len()]
+}

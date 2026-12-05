@@ -1,0 +1,7 @@
+module hr_text;
+import hr_text
+
+fn main() {
+    let line = read_line()
+    print(f"chars={line.len()} bytes={hr_utf8_len(line)} line={line}")
+}

@@ -1,0 +1,87 @@
+module hr_text;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+import hr_text
+import hr_fsprofile
+import hr_diff
+import hr_scan
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+@test
+fn f_ntfs_profile() -> Result<i32, String> {
+    let fs = hr_fs_preset("NTFS")
+    return expect(fs.case_insensitive && fs.name_max == 255 && fs.illegal.len() == 9 && fs.reserved.len() == 22, "NTFS 档案字段")
+}
+
+@test
+fn f_ext4_profile() -> Result<i32, String> {
+    let fs = hr_fs_preset("ext4")
+    return expect(!fs.case_insensitive && fs.len_unit == 1 && fs.illegal == "/" && fs.reserved.len() == 0, "ext4 档案字段")
+}
+
+@test
+fn f_illegal() -> Result<i32, String> {
+    let fs = hr_fs_preset("NTFS")
+    return expect(hr_fs_illegal_hit(fs, "a<b") == 60 && hr_fs_illegal_hit(fs, "ok.txt") == -1, "非法字符命中")
+}
+
+@test
+fn f_reserved() -> Result<i32, String> {
+    let fs = hr_fs_preset("NTFS")
+    return expect(hr_fs_reserved_hit(fs, "CON") == "CON" && hr_fs_reserved_hit(fs, "con") == "CON" && hr_fs_reserved_hit(fs, "CONX") == "" && hr_fs_reserved_hit(fs, "aux.") == "AUX", "保留名命中（含扩展名变体与尾点）")
+}
+
+@test
+fn f_len_units() -> Result<i32, String> {
+    let nt = hr_fs_preset("NTFS")
+    let ex = hr_fs_preset("ext4")
+    // 照片 = 2 个 BMP 码点 → UTF-16 也是 2；emoji 需要 4 字节 / 2 UTF-16
+    return expect(hr_fs_name_len(nt, "照片.jpg") == 6 && hr_fs_name_len(ex, "照片.jpg") == 10, "名称长度按单位（UTF-16/字节）")
+}
+
+@test
+fn d_equal() -> Result<i32, String> {
+    let d = hr_diff("same.txt", "same.txt")
+    return expect(d.len() == 1 && d[0].op == 0 && d[0].text == "same.txt", "相同名 → 单段")
+}
+
+@test
+fn d_basic() -> Result<i32, String> {
+    let d = hr_diff("IMG_1.jpg", "IMG_2.jpg")
+    // 期望：相同 IMG_，删 1 增 2，相同 .jpg —— 5 段
+    return expect(d.len() == 4 && d[0].op == 0 && d[0].text == "IMG_" && d[1].op == 2 && d[1].text == "1" && d[2].op == 1 && d[2].text == "2" && d[3].op == 0 && d[3].text == ".jpg", "替换型 diff")
+}
+
+@test
+fn d_append() -> Result<i32, String> {
+    let d = hr_diff("abc", "abcdef")
+    return expect(d.len() == 2 && d[0].op == 0 && d[0].text == "abc" && d[1].op == 1 && d[1].text == "def", "追加型 diff")
+}
+
+// 扫描沙箱测试（真实文件系统，用相对目录 _sandbox）
+@test
+fn s_scan_basic() -> Result<i32, String> {
+    dir_create("_sandbox")
+    dir_create("_sandbox\\sub")
+    write_file("_sandbox\\a.txt", "1")
+    write_file("_sandbox\\.hidden.txt", "h")
+    write_file("_sandbox\\sub\\b.md", "2")
+    var opt = hr_scan_default_options()
+    let flat = hr_scan_roots(["_sandbox"], opt, "\\")
+    let rec = HrScanOptions { recursive: true, max_depth: -1, include_files: true, include_dirs: false, include_hidden: true }
+    let rec_all = hr_scan_roots(["_sandbox"], rec, "\\")
+    var with_dirs = HrScanOptions { recursive: true, max_depth: 0, include_files: false, include_dirs: true, include_hidden: false }
+    let dirs0 = hr_scan_roots(["_sandbox"], with_dirs, "\\")
+    var ok = flat.len() == 1 && flat[0].name == "a.txt"
+    ok = ok && rec_all.len() == 3
+    ok = ok && dirs0.len() == 1 && dirs0[0].is_dir
+    // 深度 0 不进入子目录（include_dirs=true 时只有顶层目录本身）
+    return expect(ok, "扫描：平铺/递归/隐藏/目录/深度")
+}

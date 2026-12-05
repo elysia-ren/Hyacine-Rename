@@ -1,0 +1,13 @@
+module hr_text;
+import hr_text
+
+fn main() {
+    var args: Vec<String> = []
+    args.push("/c")
+    args.push("echo")
+    args.push("hello-proc")
+    let r = proc_run("cmd", args, "")
+    let exit = hr_parse_int(f"{r.get("exit").unwrap_or("0")}")
+    let out = f"{r.get("stdout").unwrap_or("")}"
+    print(f"exit={exit} out={out}")
+}

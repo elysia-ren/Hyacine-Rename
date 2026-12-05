@@ -1,0 +1,15 @@
+# 构建产物
+/target/
+umber-ffi/examples/bin/
+umber-ffi/examples/*.obj
+
+# 模型数据全量快照与产出（7MB+，可由 scripts 重建；见 umber-data/tests/fixtures/README.md）
+umber-data/snapshots/
+umber-data/out/
+
+# 本地数据
+*.local
+
+# Python 缓存（绑定目录会生成）
+__pycache__/
+*.pyc

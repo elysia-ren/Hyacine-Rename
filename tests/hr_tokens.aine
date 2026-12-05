@@ -1,0 +1,349 @@
+// hr_tokens —— token 模板展开（R09/R10）与 CRC32（%hash% 预留）
+// 本文件不含 module 声明（入口文件用 module X; 内联 + import X 标记）——见 hr_text.aine 同款约定。
+
+
+// ---- R09/R10 token 展开（M1 子集）----
+
+fn hr_eval_token(key: String, fmt: String, name: String, stem: String, ext: String, ctx: HrCtx) -> Result<String, String> {
+    if key == "name" {
+        return Ok(name)
+    }
+    if key == "stem" {
+        return Ok(stem)
+    }
+    if key == "ext" {
+        return Ok(ext)
+    }
+    if key == "parent" {
+        // 目录最后一段
+        var last = -1
+        var i = 0
+        while i < ctx.dir.len() {
+            let c = ctx.dir[i..i + 1]
+            if c == "/" || c == "\\" {
+                last = i
+            }
+            i += 1
+        }
+        return Ok(ctx.dir[last + 1..ctx.dir.len()])
+    }
+    if key == "counter" {
+        if fmt.len() > 0 {
+            let w = hr_parse_int(fmt)
+            if w > 0 {
+                return Ok(hr_pad_int(ctx.index, w))
+            }
+        }
+        return Ok(f"{ctx.index}")
+    }
+    if key == "n" {
+        // %n:2..4% 原名切片（1 基，含端点）
+        let range = fmt
+        var dots = -1
+        var i = 0
+        while i + 1 < range.len() {
+            if range[i..i + 2] == ".." {
+                dots = i
+                i = range.len()
+            } else {
+                i += 1
+            }
+        }
+        if dots < 0 {
+            return Err("%n 需要 a..b 格式")
+        }
+        let a = hr_parse_int(range[0..dots])
+        let b = hr_parse_int(range[dots + 2..range.len()])
+        if a <= 0 || b < a {
+            return Err("%n 区间非法")
+        }
+        if b > name.len() {
+            return Err("%n 区间越界")
+        }
+        return Ok(name[a - 1..b])
+    }
+    if key == "size" {
+        let path = hr_join_path(ctx.dir, name, ctx.sep)
+        let sz = file_size(path)
+        if sz < 0 {
+            return Err("无法读取文件大小")
+        }
+        return Ok(f"{sz}")
+    }
+    if key == "mtime" {
+        let path = hr_join_path(ctx.dir, name, ctx.sep)
+        let mt = file_mtime(path)
+        if mt < 0 {
+            return Err("无法读取修改时间")
+        }
+        return Ok(hr_fmt_epoch(mt, fmt))
+    }
+    if key == "hash" {
+        let path = hr_join_path(ctx.dir, name, ctx.sep)
+        if fmt == "crc32" {
+            let b = read_bytes(path)
+            if b.len() == 0 {
+                return Err("无法读取文件内容")
+            }
+            return Ok(hr_crc32_bytes(b))
+        }
+        return Err("未知哈希算法: " + fmt)
+    }
+    // 提供器：%exif:KEY% / %id3:KEY%（首个冒号分隔后 key=提供器名，fmt=元数据键）
+    if key == "exif" {
+        let path = hr_join_path(ctx.dir, name, ctx.sep)
+        let r = hr_exif_get(path, fmt)
+        match r {
+            Some(v) { return Ok(v) }
+            None { return Err("EXIF 缺值: " + fmt) }
+        }
+    }
+    if key == "id3" {
+        let path = hr_join_path(ctx.dir, name, ctx.sep)
+        let r = hr_id3_get(path, fmt)
+        match r {
+            Some(v) { return Ok(v) }
+            None { return Err("ID3 缺值: " + fmt) }
+        }
+    }
+    return Err(f"未知 token %{key}%")
+}
+
+// ---- 修改时间格式化（UTC；fmt 中 Y/m/d/H/M/S 为占位，其余字符原样）----
+
+fn hr_pad2(n: i64) -> String {
+    if n < 10 {
+        return "0" + f"{n}"
+    }
+    return f"{n}"
+}
+
+//Howard Hinnant civil_from_days（1970-01-01 起的天数 → y/m/d）
+fn hr_epoch_parts(secs: i64) -> Map {
+    var z = secs / 86400
+    let rem = secs % 86400
+    let H = rem / 3600
+    let M = (rem % 3600) / 60
+    let S = rem % 60
+    z = z + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    var m = mp + 3
+    if mp >= 10 {
+        m = mp - 9
+    }
+    if m <= 2 {
+        y += 1
+    }
+    var out = Map.new()
+    out.set("y", y)
+    out.set("m", m)
+    out.set("d", d)
+    out.set("H", H)
+    out.set("M", M)
+    out.set("S", S)
+    return out
+}
+
+fn hr_fmt_epoch(secs: i64, fmt: String) -> String {
+    let p = hr_epoch_parts(secs)
+    let y = p.get("y").unwrap_or(0)
+    let mo = p.get("m").unwrap_or(1)
+    let d = p.get("d").unwrap_or(1)
+    let H = p.get("H").unwrap_or(0)
+    let M = p.get("M").unwrap_or(0)
+    let S = p.get("S").unwrap_or(0)
+    var out = ""
+    var i = 0
+    while i < fmt.len() {
+        let c = fmt[i..i + 1]
+        if c == "Y" {
+            var ys = f"{y}"
+            while ys.len() < 4 {
+                ys = "0" + ys
+            }
+            out = out + ys
+        } else if c == "m" {
+            out = out + hr_pad2(mo)
+        } else if c == "d" {
+            out = out + hr_pad2(d)
+        } else if c == "H" {
+            out = out + hr_pad2(H)
+        } else if c == "M" {
+            out = out + hr_pad2(M)
+        } else if c == "S" {
+            out = out + hr_pad2(S)
+        } else {
+            out = out + c
+        }
+        i += 1
+    }
+    return out
+}
+
+// 字节数组的 CRC32（hex 8 位；与 hr_crc32 字符串版同多项式）
+fn hr_crc32_bytes(b: Vec<i64>) -> String {
+    var table: Vec<i64> = []
+    var i = 0
+    while i < 256 {
+        var c = i
+        var k = 0
+        while k < 8 {
+            if c % 2 == 1 {
+                c = hr_xor32(3988292384, c / 2)
+            } else {
+                c = c / 2
+            }
+            k += 1
+        }
+        table.push(c)
+        i += 1
+    }
+    var crc = 4294967295
+    var j = 0
+    while j < b.len() {
+        let idx = hr_xor32(crc % 256, b[j] % 256)
+        crc = crc / 256
+        crc = hr_xor32(crc, table[idx])
+        j += 1
+    }
+    let v = hr_xor32(crc, 4294967295)
+    var hex = "0123456789abcdef"
+    var out = ""
+    var shift = 28
+    while shift >= 0 {
+        let d = (v / hr_pow2(shift)) % 16
+        out = out + hex[d..d + 1]
+        shift -= 4
+    }
+    return out
+}
+
+fn hr_expand_tokens(template: String, name: String, stem: String, ext: String, ctx: HrCtx) -> Result<String, String> {
+    var out = ""
+    var i = 0
+    while i < template.len() {
+        let c = template[i..i + 1]
+        if c == "%" {
+            // 找下一个 %
+            var j = i + 1
+            var close = -1
+            while j < template.len() {
+                if template[j..j + 1] == "%" {
+                    close = j
+                }
+                j += 1
+                if close >= 0 {
+                    // 找到最近的闭合即止
+                    j = template.len()
+                }
+            }
+            if close < 0 {
+                return Err("token 缺少闭合 %")
+            }
+            let inner = template[i + 1..close]
+            // key:fmt（取第一个冒号——exif:DateTimeOriginal 之类的值内含冒号不能取尾）
+            var colon = -1
+            var k = 0
+            while k < inner.len() {
+                if inner[k..k + 1] == ":" {
+                    colon = k
+                    k = inner.len()
+                } else {
+                    k += 1
+                }
+            }
+            var key = inner
+            var fmt = ""
+            if colon >= 0 {
+                key = inner[0..colon]
+                fmt = inner[colon + 1..inner.len()]
+            }
+            let v = hr_eval_token(key, fmt, name, stem, ext, ctx)
+            var vv = ""
+            match v {
+                Ok(x) { vv = x }
+                Err(e) { return Err(e) }
+            }
+            out = out + vv
+            i = close + 1
+        } else {
+            out = out + c
+            i += 1
+        }
+    }
+    return Ok(out)
+}
+
+// ---- CRC32（查表即时构建；哈希 token 用）----
+
+// 32 位算术 XOR（Aine 无位运算；a/b 视为 0..2^32 无符号）
+fn hr_xor32(a: i64, b: i64) -> i64 {
+    var out = 0
+    var p = 1
+    var i = 0
+    while i < 32 {
+        let ba = (a / p) % 2
+        let bb = (b / p) % 2
+        if ba != bb {
+            out = out + p
+        }
+        p = p * 2
+        i += 1
+    }
+    return out
+}
+
+fn hr_crc32(s: String) -> String {
+    // 查表即时构建（多项式 0xEDB88320 反射）
+    var table: Vec<i64> = []
+    var i = 0
+    while i < 256 {
+        var c = i
+        var k = 0
+        while k < 8 {
+            if c % 2 == 1 {
+                c = hr_xor32(3988292384, c / 2)
+            } else {
+                c = c / 2
+            }
+            k += 1
+        }
+        table.push(c)
+        i += 1
+    }
+    var crc = 4294967295
+    var j = 0
+    while j < s.len() {
+        let idx = hr_xor32(crc % 256, s.codepoint_at(j) % 256)
+        crc = crc / 256
+        crc = hr_xor32(crc, table[idx])
+        j += 1
+    }
+    let v = hr_xor32(crc, 4294967295)
+    var hex = "0123456789abcdef"
+    var out = ""
+    var shift = 28
+    while shift >= 0 {
+        let d = (v / hr_pow2(shift)) % 16
+        out = out + hex[d..d + 1]
+        shift -= 4
+    }
+    return out
+}
+
+fn hr_pow2(e: i64) -> i64 {
+    var v = 1
+    var i = 0
+    while i < e {
+        v = v * 2
+        i += 1
+    }
+    return v
+}
+

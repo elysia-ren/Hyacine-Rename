@@ -1,0 +1,103 @@
+// probe7_script —— R12 脚本规则端到端测试（hrp/1 子进程协议）
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_script;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+module hr_override;
+module hr_selection;
+module hr_view;
+module hr_ruleops;
+module hr_profile;
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_script
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+import hr_override
+import hr_selection
+import hr_view
+import hr_ruleops
+import hr_profile
+
+fn main() {
+    // 注意：aine.exe 路径与文件路径使用 Aine 转义 \\（单反斜杠会被解释为控制字符）
+    let aine = "E:\\个人项目\\Aine\\flowc\\target\\release\\aine.exe"
+    let root = "_m4_runs\\s_" + f"{now_ms()}"
+    dir_create(root)
+    let w1 = write_file(root + "\\r1.txt", "1")
+    let w2 = write_file(root + "\\r2.txt", "2")
+    if !(w1 && w2) {
+        print("FAIL 沙箱文件创建失败")
+        return
+    }
+    // 用户脚本（含 hrp1 协议循环）
+    let script = "_m4_runs\\rename_script.aine"
+    let src = read_file("script_tpl.aine")
+    write_file(script, src)
+    var ses = hr_session_new("NTFS", "\\", "_m4_runs\\j.jsonl")
+    ses = hr_ses_load(ses, [root])
+    var rules: Vec<HrRule> = []
+    var body = Map.new()
+    body.set("script_path", script)
+    body.set("aine_path", aine)
+    body.set("batch_size", 500)
+    rules.push(HrRule { id: "s", kind: "script", enabled: true, scope_stem: false, scope_ext: false, protect: [], body: body })
+    ses = hr_ses_set_rules(ses, rules)
+    let c = hr_ses_counts(ses.rows)
+    var n_ok = 0
+    var all_prefixed = true
+    var i = 0
+    while i < ses.rows.len() {
+        if ses.rows[i].status == "ok" {
+            n_ok += 1
+        }
+        if !ses.rows[i].to_name.contains("脚本_") {
+            all_prefixed = false
+        }
+        i += 1
+    }
+    if !(n_ok == 2 && all_prefixed) {
+        print(f"FAIL 脚本规则: ok={n_ok} all_prefixed={all_prefixed} total={c.total}")
+        i = 0
+        while i < ses.rows.len() {
+            print(f"  {ses.rows[i].from_name} -> {ses.rows[i].to_name} st={ses.rows[i].status} {ses.rows[i].detail}")
+            i += 1
+        }
+        return
+    }
+    ses = hr_ses_apply(ses)
+    let ok1 = file_exists(root + "\\脚本_r1.txt")
+    let ok2 = file_exists(root + "\\脚本_r2.txt")
+    if ok1 && ok2 && ses.last_renamed == 2 {
+        print("PASS R12 脚本规则：规划 + 执行全链路")
+    } else {
+        print(f"FAIL 执行: ok1={ok1} ok2={ok2} renamed={ses.last_renamed}")
+    }
+}

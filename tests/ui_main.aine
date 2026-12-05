@@ -1,0 +1,78 @@
+// ui_main —— Hyacine Rename M2 窗口组装（ui{} 声明式界面）
+// 布局：M2 为单列核心循环（路径 → 加载 → 预览列表 → 应用/撤销/筛选），
+// 三栏布局依赖 M7 运行时的面板能力，按 R1 预案在 M2 末做 go/no-go。
+// 句柄约定：g_input（路径输入）、g_list（预览列表）——@global 声明在 ui_actions.aine，
+// ui{} 里的 Input("...", "g_input") / List("g_list") 按名字绑定到同名全局。
+
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_profile;
+module hr_ruleops;
+module hr_view;
+module hr_selection;
+module hr_override;
+module hr_script;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+module ai_bridge;
+module ui_format;
+module ui_actions;
+
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_profile
+import hr_ruleops
+import hr_view
+import hr_selection
+import hr_override
+import hr_script
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+import ai_bridge
+import ui_format
+import ui_actions
+
+fn main() {
+    ui {
+        Window("Hyacine Rename — M2", 620, 700) {
+            Text("文件夹路径：")
+            Input("D:\\photos", "g_input")
+            Button("加载", "ui_on_load")
+            List("g_list")
+            Button("应用", "ui_on_apply")
+            Button("撤销", "ui_on_undo")
+            Button("仅看可执行", "ui_on_only_ok")
+            Button("全部包含", "ui_on_include_all")
+            Text("—— AI 助手（自然语言 → 规则组） ——")
+            Input("例：把 IMG_ 前缀换成拍摄日期", "g_ai_input")
+            Button("AI 生成", "ui_on_ai_generate")
+            Button("应用 AI 规则", "ui_on_ai_apply")
+        }
+    }
+}

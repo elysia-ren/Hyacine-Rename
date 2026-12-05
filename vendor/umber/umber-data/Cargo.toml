@@ -1,0 +1,17 @@
+[package]
+name = "umber-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Model data pipeline and database: upstream sources, source adapters, canonical catalog, local DB"
+
+[dependencies]
+umber-core = { workspace = true }
+umber-model = { path = "../umber-model" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "model-data"
+path = "src/main.rs"

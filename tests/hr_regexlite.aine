@@ -1,0 +1,905 @@
+// hr_regexlite —— 受限正则引擎（Hyacine Rename）
+// 语法白名单：字面量 / . / 转义(/ / / / / / / / / \\) / 字符类[...]（区间、否定）/
+// 量词 * + ? {n} {n,m}（含懒惰 ? 后缀）/ 锚点 ^ $ / 分组 () (?:...) / 或 |
+// 实现：Thompson 编译（append + insert+shift）→ Pike VM（左优先 first-match，步数上限防爆）。
+// 值语义纪律：struct 的 Vec 字段变异一律「拷出局部 → 变异 → 重建结构体写回」。
+
+// ---- 数据结构 ----
+
+struct RInst {
+    op: i32          // 0=Char 1=Class 2=Any 3=Split 4=Jmp 5=Match 6=AssertStart 7=AssertEnd 8=Save
+    cp: i64          // Char 的码点
+    x: i32
+    y: i32           // Split 第二目标 / Save 的槽位号
+    cls: Vec<i64>    // Class 区间表 [lo0,hi0,lo1,hi1,...]
+    neg: bool        // Class 否定
+}
+
+struct RProg {
+    insts: Vec<RInst>
+    nslots: i32      // 捕获槽位数 = 2*(组数+1)
+    ci: bool         // 大小写无关
+}
+
+struct RC {          // 编译器状态（值语义：逐层返回新状态）
+    pat: Vec<i64>
+    pos: i32
+    insts: Vec<RInst>
+    holes: Vec<i32>  // 待回填为「替代结构结尾」的 Jmp 指令号
+    ngroups: i32
+    ci: bool
+    failed: bool
+    err: String
+}
+
+struct RMatch {
+    start: i32
+    end: i32
+    caps: Vec<String> // caps[0] = 整体匹配，caps[i] = 第 i 组（未参与 = ""）
+}
+
+// 以「变异后的 insts」重建 RC（其余字段原样拷贝）
+fn rc_with_insts(rc: RC, insts: Vec<RInst>) -> RC {
+    return RC { pat: rc.pat, pos: rc.pos, insts: insts, holes: rc.holes, ngroups: rc.ngroups, ci: rc.ci, failed: rc.failed, err: rc.err }
+}
+
+// ---- 基础发射/修改（全部经拷出模式）----
+
+fn hr_re_emit(rc: RC, op: i32) -> RC {
+    var insts = rc.insts
+    insts.push(RInst { op: op, cp: 0, x: 0, y: 0, cls: [], neg: false })
+    return rc_with_insts(rc, insts)
+}
+
+// 在 at 处插入 Split，并把 ≥at 的既有跳转目标与 holes 索引整体后移
+fn rc_insert_split(rc: RC, at: i32, bx: i32, by: i32) -> RC {
+    var insts = rc.insts
+    var i = 0
+    while i < insts.len() {
+        let inst = insts[i]
+        if i != at {
+            var nx = inst.x
+            var ny = inst.y
+            if inst.op == 3 || inst.op == 4 || inst.op == 8 {
+                if nx > at {
+                    nx += 1
+                }
+                if ny > at && inst.op == 3 {
+                    ny += 1
+                }
+            }
+            insts[i] = RInst { op: inst.op, cp: inst.cp, x: nx, y: ny, cls: inst.cls, neg: inst.neg }
+        }
+        i += 1
+    }
+    var holes = rc.holes
+    var h = 0
+    while h < holes.len() {
+        if holes[h] >= at {
+            holes[h] = holes[h] + 1
+        }
+        h += 1
+    }
+    insts.insert(at, RInst { op: 3, cp: 0, x: bx, y: by, cls: [], neg: false })
+    return rc_with_insts(rc, insts)
+}
+
+fn rc_set_xy(rc: RC, idx: i32, x: i32, y: i32) -> RC {
+    var insts = rc.insts
+    let inst = insts[idx]
+    insts[idx] = RInst { op: inst.op, cp: inst.cp, x: x, y: y, cls: inst.cls, neg: inst.neg }
+    return rc_with_insts(rc, insts)
+}
+
+fn rc_set_cp(rc: RC, idx: i32, cp: i64) -> RC {
+    var insts = rc.insts
+    let inst = insts[idx]
+    insts[idx] = RInst { op: inst.op, cp: cp, x: inst.x, y: inst.y, cls: inst.cls, neg: inst.neg }
+    return rc_with_insts(rc, insts)
+}
+
+fn rc_set_class(rc: RC, idx: i32, cls: Vec<i64>, neg: bool) -> RC {
+    var insts = rc.insts
+    let inst = insts[idx]
+    insts[idx] = RInst { op: inst.op, cp: inst.cp, x: inst.x, y: inst.y, cls: cls, neg: neg }
+    return rc_with_insts(rc, insts)
+}
+
+fn rc_fail(rc: RC, msg: String) -> RC {
+    var rc2 = rc
+    if !rc2.failed {
+        rc2.failed = true
+        rc2.err = msg
+    }
+    return rc2
+}
+
+fn rc_peek(rc: RC) -> i64 {
+    if rc.pos >= rc.pat.len() {
+        return -1
+    }
+    return rc.pat[rc.pos]
+}
+
+fn rc_advance(rc: RC) -> RC {
+    var rc2 = rc
+    rc2.pos += 1
+    return rc2
+}
+
+fn rc_is_digit(cp: i64) -> bool {
+    return cp >= 48 && cp <= 57
+}
+
+// ---- 字符类展开 ----
+
+// 把 / / / 追加为区间
+fn rc_push_class_escape(cls: Vec<i64>, cp: i64) -> Vec<i64> {
+    var out = cls
+    if cp == 100 || cp == 68 {
+        out.push(48)
+        out.push(57)
+        return out
+    }
+    if cp == 119 || cp == 87 {
+        out.push(48)
+        out.push(57)
+        out.push(65)
+        out.push(90)
+        out.push(95)
+        out.push(95)
+        out.push(97)
+        out.push(122)
+        return out
+    }
+    if cp == 115 || cp == 83 {
+        out.push(9)
+        out.push(13)
+        out.push(32)
+        out.push(32)
+        return out
+    }
+    return out
+}
+
+// ---- 编译：解析 + 发射（parse_atom/alt 相互递归，扁平提升允许前向引用）----
+
+fn rc_parse_atom(rc: RC) -> RC {
+    var rc2 = rc
+    let c = rc_peek(rc2)
+    if c < 0 {
+        return rc_fail(rc2, "意外的结尾")
+    }
+    if c == 40 {
+        // '(' 分组
+        rc2 = rc_advance(rc2)
+        var capturing = true
+        if rc_peek(rc2) == 63 {
+            rc2 = rc_advance(rc2)
+            if rc_peek(rc2) == 58 {
+                rc2 = rc_advance(rc2)
+                capturing = false
+            } else {
+                return rc_fail(rc2, "不支持的 (?…) 语法（前瞻/命名组）")
+            }
+        }
+        var gid = -1
+        if capturing {
+            rc2.ngroups += 1
+            gid = rc2.ngroups
+            rc2 = hr_re_emit(rc2, 8)
+            rc2 = rc_set_xy(rc2, rc2.insts.len() - 1, 0, 2 * gid)
+        }
+        rc2 = rc_parse_alt(rc2)
+        if rc2.failed {
+            return rc2
+        }
+        if rc_peek(rc2) != 41 {
+            return rc_fail(rc2, "缺少右括号 )")
+        }
+        rc2 = rc_advance(rc2)
+        if capturing {
+            rc2 = hr_re_emit(rc2, 8)
+            rc2 = rc_set_xy(rc2, rc2.insts.len() - 1, 0, 2 * gid + 1)
+        }
+        return rc2
+    }
+    if c == 91 {
+        // '[' 字符类
+        return rc_parse_class(rc2)
+    }
+    if c == 46 {
+        // '.' 任意
+        rc2 = rc_advance(rc2)
+        return hr_re_emit(rc2, 2)
+    }
+    if c == 94 {
+        // '^'
+        rc2 = rc_advance(rc2)
+        return hr_re_emit(rc2, 6)
+    }
+    if c == 36 {
+        // '$'
+        rc2 = rc_advance(rc2)
+        return hr_re_emit(rc2, 7)
+    }
+    if c == 92 {
+        // '\' 转义
+        rc2 = rc_advance(rc2)
+        let e = rc_peek(rc2)
+        if e < 0 {
+            return rc_fail(rc2, "结尾处的孤立反斜杠")
+        }
+        rc2 = rc_advance(rc2)
+        if e == 100 || e == 68 || e == 119 || e == 87 || e == 115 || e == 83 {
+            var cls: Vec<i64> = []
+            cls = rc_push_class_escape(cls, e)
+            let neg = e == 68 || e == 87 || e == 83
+            rc2 = hr_re_emit(rc2, 1)
+            rc2 = rc_set_class(rc2, rc2.insts.len() - 1, cls, neg)
+            return rc2
+        }
+        var lit = e
+        if e == 110 {
+            lit = 10
+        }
+        if e == 116 {
+            lit = 9
+        }
+        if e == 114 {
+            lit = 13
+        }
+        rc2 = hr_re_emit(rc2, 0)
+        rc2 = rc_set_cp(rc2, rc2.insts.len() - 1, lit)
+        return rc2
+    }
+    if c == 41 || c == 124 {
+        return rc_fail(rc2, "意外的 ) 或 |")
+    }
+    if c == 42 || c == 43 || c == 63 {
+        return rc_fail(rc2, "量词缺少前置原子")
+    }
+    // 普通字符
+    rc2 = rc_advance(rc2)
+    rc2 = hr_re_emit(rc2, 0)
+    rc2 = rc_set_cp(rc2, rc2.insts.len() - 1, c)
+    return rc2
+}
+
+fn rc_parse_class(rc: RC) -> RC {
+    var rc2 = rc
+    rc2 = rc_advance(rc2) // 吃掉 '['
+    var neg = false
+    if rc_peek(rc2) == 94 {
+        neg = true
+        rc2 = rc_advance(rc2)
+    }
+    var cls: Vec<i64> = []
+    var first = true
+    while true {
+        let c = rc_peek(rc2)
+        if c < 0 {
+            return rc_fail(rc2, "字符类缺少右方括号 ]")
+        }
+        if c == 93 && !first {
+            rc2 = rc_advance(rc2)
+            break
+        }
+        first = false
+        var lo = -1
+        if c == 92 {
+            rc2 = rc_advance(rc2)
+            let e = rc_peek(rc2)
+            if e < 0 {
+                return rc_fail(rc2, "字符类结尾的孤立反斜杠")
+            }
+            rc2 = rc_advance(rc2)
+            if e == 68 || e == 87 || e == 83 {
+                return rc_fail(rc2, "字符类内的 \\D \\W \\S 不支持，请改写为 [^...]")
+            }
+            if e == 100 || e == 119 || e == 115 {
+                cls = rc_push_class_escape(cls, e)
+                lo = -2
+            } else {
+                lo = e
+                if e == 110 {
+                    lo = 10
+                }
+                if e == 116 {
+                    lo = 9
+                }
+                if e == 114 {
+                    lo = 13
+                }
+            }
+        } else {
+            lo = c
+            rc2 = rc_advance(rc2)
+        }
+        if lo == -2 {
+            continue
+        }
+        // 区间 a-b（'-' 后接非 ']' 才视为区间）
+        if rc_peek(rc2) == 45 && rc2.pos + 1 < rc2.pat.len() && rc2.pat[rc2.pos + 1] != 93 {
+            rc2 = rc_advance(rc2)
+            var hi = rc_peek(rc2)
+            rc2 = rc_advance(rc2)
+            if hi == 92 {
+                hi = rc_peek(rc2)
+                rc2 = rc_advance(rc2)
+                if hi == 110 {
+                    hi = 10
+                }
+                if hi == 116 {
+                    hi = 9
+                }
+                if hi == 114 {
+                    hi = 13
+                }
+            }
+            if hi < lo {
+                return rc_fail(rc2, "字符类区间上下界颠倒")
+            }
+            cls.push(lo)
+            cls.push(hi)
+        } else {
+            cls.push(lo)
+            cls.push(lo)
+        }
+    }
+    // ci：为落在 a-z 的区间补 A-Z 镜像
+    if rc2.ci {
+        var extra: Vec<i64> = []
+        var i = 0
+        while i < cls.len() {
+            let lo = cls[i]
+            let hi = cls[i + 1]
+            var x0 = lo
+            var x1 = hi
+            if lo >= 97 && lo <= 122 {
+                x0 = lo - 32
+            }
+            if hi >= 97 && hi <= 122 {
+                x1 = hi - 32
+            }
+            if !(x0 == lo && x1 == hi) {
+                extra.push(x0)
+                extra.push(x1)
+            }
+            i += 2
+        }
+        var j = 0
+        while j < extra.len() {
+            cls.push(extra[j])
+            j += 1
+        }
+    }
+    rc2 = hr_re_emit(rc2, 1)
+    rc2 = rc_set_class(rc2, rc2.insts.len() - 1, cls, neg)
+    return rc2
+}
+
+fn rc_parse_concat(rc: RC) -> RC {
+    var rc2 = rc
+    while true {
+        let c = rc_peek(rc2)
+        if c < 0 || c == 41 || c == 124 {
+            return rc2
+        }
+        let a = rc2.insts.len()
+        rc2 = rc_parse_atom(rc2)
+        if rc2.failed {
+            return rc2
+        }
+        // 后缀量词
+        while true {
+            let q = rc_peek(rc2)
+            if q == 42 {
+                rc2 = rc_advance(rc2)
+                var lazy = false
+                if rc_peek(rc2) == 63 {
+                    lazy = true
+                    rc2 = rc_advance(rc2)
+                }
+                rc2 = rc_apply_star(rc2, a, lazy)
+            } else if q == 43 {
+                rc2 = rc_advance(rc2)
+                var lazy = false
+                if rc_peek(rc2) == 63 {
+                    lazy = true
+                    rc2 = rc_advance(rc2)
+                }
+                rc2 = rc_apply_plus(rc2, a, lazy)
+            } else if q == 63 {
+                rc2 = rc_advance(rc2)
+                var lazy = false
+                if rc_peek(rc2) == 63 {
+                    lazy = true
+                    rc2 = rc_advance(rc2)
+                }
+                rc2 = rc_apply_opt(rc2, a, lazy)
+            } else if q == 123 {
+                rc2 = rc_advance(rc2)
+                var nstr = ""
+                while rc_is_digit(rc_peek(rc2)) {
+                    nstr = nstr + f"{rc_peek(rc2) - 48}"
+                    rc2 = rc_advance(rc2)
+                }
+                if nstr.len() == 0 {
+                    return rc_fail(rc2, "{ 后缺少数字")
+                }
+                let n = hr_parse_int(nstr)
+                var m = n
+                var has_m = false
+                if rc_peek(rc2) == 44 {
+                    rc2 = rc_advance(rc2)
+                    var mstr = ""
+                    while rc_is_digit(rc_peek(rc2)) {
+                        mstr = mstr + f"{rc_peek(rc2) - 48}"
+                        rc2 = rc_advance(rc2)
+                    }
+                    if mstr.len() > 0 {
+                        m = hr_parse_int(mstr)
+                        has_m = true
+                    } else {
+                        m = 99
+                        has_m = true
+                    }
+                }
+                if rc_peek(rc2) != 125 {
+                    return rc_fail(rc2, "缺少 }")
+                }
+                rc2 = rc_advance(rc2)
+                if !has_m {
+                    has_m = true
+                }
+                if n < 0 || n > 99 || m < n || m > 99 {
+                    return rc_fail(rc2, "{n,m} 限定 0..99 且 n ≤ m")
+                }
+                rc2 = rc_apply_repeat(rc2, a, n, m, has_m)
+            } else {
+                break
+            }
+        }
+    }
+}
+
+// 星号：a 前插 Split(body, exit)，末尾 Jmp 回 Split
+fn rc_apply_star(rc: RC, a: i32, lazy: bool) -> RC {
+    var rc2 = rc
+    let old_len = rc2.insts.len()
+    rc2 = rc_insert_split(rc2, a, a + 1, old_len + 2)
+    rc2 = hr_re_emit(rc2, 4)
+    rc2 = rc_set_xy(rc2, rc2.insts.len() - 1, a, 0)
+    if lazy {
+        var insts = rc2.insts
+        let sp = insts[a]
+        insts[a] = RInst { op: 3, cp: sp.cp, x: sp.y, y: sp.x, cls: sp.cls, neg: sp.neg }
+        rc2 = rc_with_insts(rc2, insts)
+    }
+    return rc2
+}
+
+// 把 copy 片段追加到末尾（内部跳转目标平移 delta；Save 的 y 是槽位不平移）
+fn rc_append_copy(rc: RC, copy: Vec<RInst>, delta: i32) -> RC {
+    var insts = rc.insts
+    var j = 0
+    while j < copy.len() {
+        let inst = copy[j]
+        var nx = inst.x
+        var ny = inst.y
+        if inst.op == 3 || inst.op == 4 {
+            nx += delta
+            if inst.op == 3 {
+                ny += delta
+            }
+        }
+        insts.push(RInst { op: inst.op, cp: inst.cp, x: nx, y: ny, cls: inst.cls, neg: inst.neg })
+        j += 1
+    }
+    return rc_with_insts(rc, insts)
+}
+
+fn rc_snapshot(rc: RC, a: i32) -> Vec<RInst> {
+    var copy: Vec<RInst> = []
+    var i = a
+    while i < rc.insts.len() {
+        let inst = rc.insts[i]
+        copy.push(RInst { op: inst.op, cp: inst.cp, x: inst.x, y: inst.y, cls: inst.cls, neg: inst.neg })
+        i += 1
+    }
+    return copy
+}
+
+// 加号 = e e*（复制原子片段，星号套在追加副本上）
+fn rc_apply_plus(rc: RC, a: i32, lazy: bool) -> RC {
+    var rc2 = rc
+    let copy = rc_snapshot(rc2, a)
+    let delta = rc2.insts.len() - a
+    rc2 = rc_append_copy(rc2, copy, delta)
+    let a2 = rc2.insts.len() - copy.len()
+    return rc_apply_star(rc2, a2, lazy)
+}
+
+// 可选：a 前插 Split(body, exit)，无回跳
+fn rc_apply_opt(rc: RC, a: i32, lazy: bool) -> RC {
+    var rc2 = rc
+    let old_len = rc2.insts.len()
+    rc2 = rc_insert_split(rc2, a, a + 1, old_len + 1)
+    if lazy {
+        var insts = rc2.insts
+        let sp = insts[a]
+        insts[a] = RInst { op: 3, cp: sp.cp, x: sp.y, y: sp.x, cls: sp.cls, neg: sp.neg }
+        rc2 = rc_with_insts(rc2, insts)
+    }
+    return rc2
+}
+
+// {n}/{n,m}：n 份必备 + (m-n) 份可选（无上限 = 99-n 份可选）；可选套在各份副本上
+fn rc_apply_repeat(rc: RC, a: i32, n: i64, m: i64, has_m: bool) -> RC {
+    var rc2 = rc
+    let copy = rc_snapshot(rc2, a)
+    var k = 1
+    while k < n {
+        let delta = rc2.insts.len() - a
+        rc2 = rc_append_copy(rc2, copy, delta)
+        k += 1
+    }
+    var opt = m - n
+    if !has_m {
+        opt = 99 - n
+    }
+    while opt > 0 {
+        let delta = rc2.insts.len() - a
+        rc2 = rc_append_copy(rc2, copy, delta)
+        let a2 = rc2.insts.len() - copy.len()
+        rc2 = rc_apply_opt(rc2, a2, false)
+        opt -= 1
+    }
+    return rc2
+}
+
+fn rc_parse_alt(rc: RC) -> RC {
+    var rc2 = rc
+    let s0 = rc2.insts.len()
+    rc2 = rc_parse_concat(rc2)
+    if rc2.failed {
+        return rc2
+    }
+    if rc_peek(rc2) != 124 {
+        return rc2
+    }
+    // 多分支：s0 插入口 Split，之后每个分支体前再插 Split，出口 Jmp 统一回填到结尾
+    rc2 = rc_insert_split(rc2, s0, s0 + 1, 0)
+    var sp = s0
+    var holes_alt: Vec<i32> = []
+    while rc_peek(rc2) == 124 {
+        rc2 = rc_advance(rc2)
+        let j = rc2.insts.len()
+        rc2 = hr_re_emit(rc2, 4)
+        holes_alt.push(j)
+        let sp2 = rc2.insts.len()
+        rc2 = rc_parse_concat(rc2)
+        if rc2.failed {
+            return rc2
+        }
+        rc2 = rc_insert_split(rc2, sp2, sp2 + 1, 0)
+        rc2 = rc_set_xy(rc2, sp, rc2.insts[sp].x, sp2)
+        sp = sp2
+    }
+    let end = rc2.insts.len()
+    rc2 = rc_set_xy(rc2, sp, rc2.insts[sp].x, end)
+    var h = 0
+    while h < holes_alt.len() {
+        rc2 = rc_set_xy(rc2, holes_alt[h], end, 0)
+        h += 1
+    }
+    return rc2
+}
+
+fn hr_re_compile(pattern: String, ci: bool) -> Result<RProg, String> {
+    var pat: Vec<i64> = []
+    var i = 0
+    while i < pattern.len() {
+        pat.push(pattern.codepoint_at(i))
+        i += 1
+    }
+    var rc = RC { pat: pat, pos: 0, insts: [], holes: [], ngroups: 0, ci: ci, failed: false, err: "" }
+    rc = hr_re_emit(rc, 8) // Save 槽 0：整体匹配起点
+    rc = rc_set_xy(rc, rc.insts.len() - 1, 0, 0)
+    rc = rc_parse_alt(rc)
+    if rc.failed {
+        return Err(rc.err)
+    }
+    if rc.pos < rc.pat.len() {
+        return Err("存在未消费的字符（多余右括号？）")
+    }
+    rc = hr_re_emit(rc, 8) // Save 槽 1：整体匹配终点
+    rc = rc_set_xy(rc, rc.insts.len() - 1, 0, 1)
+    rc = hr_re_emit(rc, 5) // Match
+    return Ok(RProg { insts: rc.insts, nslots: 2 * (rc.ngroups + 1), ci: ci })
+}
+
+// ---- Pike VM 匹配 ----
+
+struct RThread {
+    pc: i32
+    caps: Vec<i64>
+}
+
+struct RAdd {
+    list: Vec<RThread>
+    visited: Vec<i32>
+    budget: i64
+}
+
+fn hr_re_fold(cp: i64, ci: bool) -> i64 {
+    if ci && cp >= 65 && cp <= 90 {
+        return cp + 32
+    }
+    return cp
+}
+
+fn hr_re_class_hit(inst: RInst, cp: i64, ci: bool) -> bool {
+    let c = hr_re_fold(cp, ci)
+    var hit = false
+    var i = 0
+    while i < inst.cls.len() {
+        if c >= inst.cls[i] && c <= inst.cls[i + 1] {
+            hit = true
+        }
+        i += 2
+    }
+    if inst.neg {
+        return !hit
+    }
+    return hit
+}
+
+// 显式栈加线程（Split/Jmp/Save/锚点内联推进）；首访胜出 = 左优先。
+// 值语义下递归返回结构体会反复深拷贝 Vec —— 用单函数 + 工作栈规避。
+fn rc_add_all(st: RAdd, prog: RProg, start_pc: i32, pos: i32, caps0: Vec<i64>, chars: Vec<i64>, slen: i32) -> RAdd {
+    var list = st.list
+    var visited = st.visited
+    var budget = st.budget
+    var stack: Vec<RThread> = []
+    stack.push(RThread { pc: start_pc, caps: caps0 })
+    while stack.len() > 0 {
+        if budget <= 0 {
+            break
+        }
+        // 弹出栈顶
+        let th = stack[stack.len() - 1]
+        var rest: Vec<RThread> = []
+        var r = 0
+        while r < stack.len() - 1 {
+            rest.push(stack[r])
+            r += 1
+        }
+        stack = rest
+        // 首访标记
+        var seen = false
+        var k = 0
+        while k < visited.len() {
+            if visited[k] == th.pc {
+                seen = true
+            }
+            k += 1
+        }
+        if seen {
+            continue
+        }
+        visited.push(th.pc)
+        budget -= 1
+        let inst = prog.insts[th.pc]
+        if inst.op == 4 {
+            // Jmp
+            stack.push(RThread { pc: inst.x, caps: th.caps })
+            continue
+        }
+        if inst.op == 3 {
+            // Split：栈 LIFO —— 先压 y（低优先）再压 x（高优先）
+            stack.push(RThread { pc: inst.y, caps: th.caps })
+            stack.push(RThread { pc: inst.x, caps: th.caps })
+            continue
+        }
+        if inst.op == 8 {
+            // Save：复制捕获槽
+            var caps2: Vec<i64> = []
+            var i = 0
+            while i < th.caps.len() {
+                caps2.push(th.caps[i])
+                i += 1
+            }
+            if inst.y < caps2.len() {
+                caps2[inst.y] = pos
+            }
+            stack.push(RThread { pc: th.pc + 1, caps: caps2 })
+            continue
+        }
+        if inst.op == 6 {
+            // AssertStart
+            if pos == 0 {
+                stack.push(RThread { pc: th.pc + 1, caps: th.caps })
+            }
+            continue
+        }
+        if inst.op == 7 {
+            // AssertEnd
+            if pos == slen {
+                stack.push(RThread { pc: th.pc + 1, caps: th.caps })
+            }
+            continue
+        }
+        // Char/Class/Any → 消耗型，加入当前列表
+        list.push(RThread { pc: th.pc, caps: th.caps })
+    }
+    return RAdd { list: list, visited: visited, budget: budget }
+}
+
+// 从 s[pos0..] 找最左优先匹配
+fn hr_re_search(prog: RProg, s: String, pos0: i32) -> Result<Option<RMatch>, String> {
+    var chars: Vec<i64> = []
+    var i = 0
+    while i < s.len() {
+        chars.push(s.codepoint_at(i))
+        i += 1
+    }
+    let slen = chars.len()
+    var caps0: Vec<i64> = []
+    var z = 0
+    while z < prog.nslots {
+        caps0.push(-1)
+        z += 1
+    }
+    var clist: Vec<RThread> = []
+    var nlist: Vec<RThread> = []
+    var matched = false
+    var m_start = -1
+    var m_end = -1
+    var m_caps: Vec<i64> = []
+    var budget = 20000
+    var pos = pos0
+    while pos <= slen {
+        // 新起点线程：仅在尚未找到匹配时添加（找到后新起点优先级更低，放弃）
+        if !matched {
+            var addst = RAdd { list: clist, visited: [], budget: budget }
+            addst = rc_add_all(addst, prog, 0, pos, caps0, chars, slen)
+            clist = addst.list
+            budget = addst.budget
+            if budget <= 0 {
+                return Err("回溯预算耗尽（模式过复杂）")
+            }
+        }
+        var t = 0
+        while t < clist.len() {
+            let th = clist[t]
+            let inst = prog.insts[th.pc]
+            if inst.op == 5 {
+                // 记录并剪掉同位更低优先级线程；更高优先级的存活线程可继续延伸并覆写
+                matched = true
+                m_start = th.caps[0]
+                m_end = th.caps[1]
+                m_caps = th.caps
+                break
+            }
+            var can_consume = false
+            if inst.op == 0 {
+                if pos < slen {
+                    let hit = chars[pos] == inst.cp || (prog.ci && hr_re_fold(chars[pos], true) == hr_re_fold(inst.cp, true))
+                    can_consume = hit
+                }
+            } else if inst.op == 1 {
+                if pos < slen && hr_re_class_hit(inst, chars[pos], prog.ci) {
+                    can_consume = true
+                }
+            } else if inst.op == 2 {
+                if pos < slen {
+                    can_consume = true
+                }
+            }
+            if can_consume {
+                // 消耗一字符后，下一 pc 可能仍是控制指令链 → 必须再过 add_all 解析
+                var stepst = RAdd { list: nlist, visited: [], budget: budget }
+                stepst = rc_add_all(stepst, prog, th.pc + 1, pos + 1, th.caps, chars, slen)
+                nlist = stepst.list
+                budget = stepst.budget
+            }
+            t += 1
+        }
+        clist = nlist
+        nlist = []
+        pos += 1
+    }
+    if !matched {
+        return Ok(None)
+    }
+    var capstrs: Vec<String> = []
+    var gi = 0
+    while gi < prog.nslots / 2 {
+        let st = m_caps[2 * gi]
+        let en = m_caps[2 * gi + 1]
+        if st >= 0 && en >= st {
+            capstrs.push(s[st..en])
+        } else {
+            capstrs.push("")
+        }
+        gi += 1
+    }
+    return Ok(Some(RMatch { start: m_start, end: m_end, caps: capstrs }))
+}
+
+// 便捷：整个串内找第一个匹配
+fn hr_re_find(prog: RProg, s: String) -> Result<Option<RMatch>, String> {
+    return hr_re_search(prog, s, 0)
+}
+
+// 替换展开：$0..$9 与 $$；未参与组 → ""
+fn hr_re_expand(m: RMatch, with: String) -> String {
+    var out = ""
+    var i = 0
+    while i < with.len() {
+        let c = with[i..i + 1]
+        if c == "$" && i + 1 < with.len() {
+            let nx = with[i + 1..i + 2]
+            if nx == "$" {
+                out = out + "$"
+                i += 2
+                continue
+            }
+            let n = hr_parse_int(nx)
+            if n >= 0 && n < m.caps.len() {
+                out = out + m.caps[n]
+                i += 2
+                continue
+            }
+        }
+        out = out + c
+        i += 1
+    }
+    return out
+}
+
+// 替换（all=false 仅第一处，true 全部）；空匹配自动前进
+fn hr_re_replace(prog: RProg, s: String, with: String, all: bool) -> Result<String, String> {
+    var out = ""
+    var pos = 0
+    var guard = 0
+    while guard < 10000 {
+        guard += 1
+        if pos > s.len() {
+            break
+        }
+        let r = hr_re_search(prog, s[pos..s.len()], 0)
+        var found = false
+        var mm = RMatch { start: 0, end: 0, caps: [] }
+        match r {
+            Ok(m) {
+                match m {
+                    Some(got) {
+                        found = true
+                        mm = got
+                    }
+                    None { found = false }
+                }
+            }
+            Err(e) {
+                return Err(e)
+            }
+        }
+        if !found {
+            break
+        }
+        out = out + s[pos..pos + mm.start]
+        out = out + hr_re_expand(mm, with)
+        var adv = mm.end
+        if adv == 0 {
+            adv = 1
+        }
+        pos += adv
+        if !all {
+            return Ok(out + s[pos..s.len()])
+        }
+    }
+    return Ok(out + s[pos..s.len()])
+}

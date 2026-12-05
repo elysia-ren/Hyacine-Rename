@@ -1,0 +1,291 @@
+// probe7 —— M4 智能规则测试：token 扩展 / EXIF / ID3 / 正则助手 / 脚本规则（脚本用例见 probe7_script）
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_script;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+module hr_override;
+module hr_selection;
+module hr_view;
+module hr_ruleops;
+module hr_profile;
+module hr_exif;
+module hr_id3;
+module hr_regexhelper;
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_script
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+import hr_override
+import hr_selection
+import hr_view
+import hr_ruleops
+import hr_profile
+import hr_exif
+import hr_id3
+import hr_regexhelper
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+fn mk_ctx(dir: String, name: String) -> HrCtx {
+    return HrCtx { index: 1, folder_index: 1, dir: dir, sep: "/", fs: hr_fs_preset("NTFS") }
+}
+
+fn eval1(template: String, dir: String, name: String) -> Result<String, String> {
+    let sp = hr_split_name(name)
+    return hr_expand_tokens(template, name, sp.stem, sp.ext, mk_ctx(dir, name))
+}
+
+// ---- token 扩展 ----
+
+@test
+fn t_mtime_fmt_known() -> Result<i32, String> {
+    // 已知时间戳：2024-03-15 09:30:00 UTC
+    let s = hr_fmt_epoch(1710495000, "Y-m-d H:M:S")
+    return expect(s == "2024-03-15 09:30:00", "历法换算 Y-m-d H:M:S")
+}
+
+@test
+fn t_mtime_fmt_shape() -> Result<i32, String> {
+    // 真实文件的 mtime → 格式化形状校验（YYYY-MM-DD）
+    dir_create("_m4")
+    write_file("_m4\\t.txt", "x")
+    let mt = file_mtime("_m4\\t.txt")
+    let s = hr_fmt_epoch(mt, "Y-m-d")
+    let p = hr_re_compile("^\\d{4}-\\d{2}-\\d{2}$", false)?
+    let r = hr_re_find(p, s)?
+    var ok = false
+    match r {
+        Some(m) { ok = true }
+        None { ok = false }
+    }
+    return expect(ok, "%mtime% 格式形状 YYYY-MM-DD")
+}
+
+@test
+fn t_mtime_token() -> Result<i32, String> {
+    dir_create("_m4")
+    write_file("_m4\\t.txt", "x")
+    let mt = file_mtime("_m4\\t.txt")
+    let r = eval1("%mtime:Y-m-d%", "_m4", "t.txt")
+    var v = ""
+    match r {
+        Ok(x) { v = x }
+        Err(e) { return Err("token Err: " + e) }
+    }
+    return expect(v == hr_fmt_epoch(mt, "Y-m-d"), "%mtime:Y-m-d% token 与 file_mtime 一致")
+}
+
+@test
+fn t_size_token() -> Result<i32, String> {
+    dir_create("_m4")
+    write_file("_m4\\t2.txt", "12345")
+    let r = eval1("%size%", "_m4", "t2.txt")
+    var v = ""
+    match r {
+        Ok(x) { v = x }
+        Err(e) { return Err("token Err: " + e) }
+    }
+    return expect(v == "5", "%size% token")
+}
+
+@test
+fn t_crc32_bytes() -> Result<i32, String> {
+    dir_create("_m4")
+    write_file("_m4\\c.bin", "123456789")
+    let b = read_bytes("_m4\\c.bin")
+    let c = hr_crc32_bytes(b)
+    // CRC32("123456789") = CBF43926（标准校验值）
+    return expect(c == "cbf43926", "CRC32 标准校验值 CBF43926")
+}
+
+@test
+fn t_hash_token() -> Result<i32, String> {
+    dir_create("_m4")
+    write_file("_m4\\c2.bin", "123456789")
+    let r = eval1("%hash:crc32%", "_m4", "c2.bin")
+    var v = ""
+    match r {
+        Ok(x) { v = x }
+        Err(e) { return Err("token Err: " + e) }
+    }
+    return expect(v == "cbf43926", "%hash:crc32% token")
+}
+
+@test
+fn t_unknown_token_still_err() -> Result<i32, String> {
+    let r = eval1("%nope%", "_m4", "x.txt")
+    var failed = false
+    match r {
+        Ok(x) { failed = false }
+        Err(e) { failed = true }
+    }
+    return expect(failed, "未知 token 仍报 Err")
+}
+
+// ---- EXIF 提供器 ----
+
+@test
+fn x_exif_datetime() -> Result<i32, String> {
+    let r = hr_exif_get("fixtures\\test_exif.jpg", "DateTimeOriginal")
+    var v = ""
+    var got = false
+    match r {
+        Some(s) {
+            got = true
+            v = s
+        }
+        None { got = false }
+    }
+    if !got {
+        return Err("EXIF 未命中")
+    }
+    return expect(v == "2024:03:15 09:30:00", "EXIF DateTimeOriginal 原样读出")
+}
+
+@test
+fn x_exif_token() -> Result<i32, String> {
+    let r = eval1("%exif:DateTimeOriginal%", "fixtures", "test_exif.jpg")
+    var v = ""
+    match r {
+        Ok(x) { v = x }
+        Err(e) { return Err("token Err: " + e) }
+    }
+    return expect(v == "2024:03:15 09:30:00", "%exif:DateTimeOriginal% token")
+}
+
+@test
+fn x_exif_missing() -> Result<i32, String> {
+    let r = hr_exif_get("fixtures\\plain.jpg", "DateTimeOriginal")
+    var none = false
+    match r {
+        Some(s) { none = false }
+        None { none = true }
+    }
+    return expect(none, "无 EXIF 图 → None")
+}
+
+// ---- ID3 提供器 ----
+
+@test
+fn i_id3_v1() -> Result<i32, String> {
+    let r1 = hr_id3_get("fixtures\\test_id3.mp3", "title")
+    var t = "<missing>"
+    match r1 {
+        Some(v) { t = v }
+        None { t = "<missing>" }
+    }
+    let r2 = hr_id3_get("fixtures\\test_id3.mp3", "artist")
+    var a = "<missing>"
+    match r2 {
+        Some(v) { a = v }
+        None { a = "<missing>" }
+    }
+    let r3 = hr_id3_get("fixtures\\test_id3.mp3", "year")
+    var y = "<missing>"
+    match r3 {
+        Some(v) { y = v }
+        None { y = "<missing>" }
+    }
+    return expect(t == "Demo Song" && a == "Test Artist" && y == "2023", "ID3v1 title/artist/year")
+}
+
+@test
+fn i_id3_v1_track() -> Result<i32, String> {
+    let r = hr_id3_get("fixtures\\test_id3.mp3", "track")
+    var v = "<missing>"
+    match r {
+        Some(x) { v = x }
+        None { v = "<missing>" }
+    }
+    return expect(v == "7", "ID3v1.1 track=7")
+}
+
+@test
+fn i_id3_v2() -> Result<i32, String> {
+    let r = hr_id3_get("fixtures\\test_id3v2.mp3", "title")
+    var t = "<missing>"
+    match r {
+        Some(v) { t = v }
+        None { t = "<missing>" }
+    }
+    let r2 = hr_id3_get("fixtures\\test_id3v2.mp3", "artist")
+    var a = "<missing>"
+    match r2 {
+        Some(v) { a = v }
+        None { a = "<missing>" }
+    }
+    return expect(t == "V2 Title" && a == "V2 Artist", "ID3v2.3 TIT2/TPE1")
+}
+
+// ---- 正则助手（L1 / L2）----
+
+@test
+fn h_l1_prefix() -> Result<i32, String> {
+    let pr = hr_l1_compile_cond(HrL1Cond { kind: "prefix", text: "IMG_" })
+    var p = ""
+    match pr {
+        Ok(x) { p = x }
+        Err(e) { return Err("compile Err: " + e) }
+    }
+    return expect(p == "^IMG_", "L1 开头是")
+}
+
+@test
+fn h_l1_suffix_escape() -> Result<i32, String> {
+    let pr = hr_l1_compile_cond(HrL1Cond { kind: "suffix", text: ".txt" })
+    var p = ""
+    match pr {
+        Ok(x) { p = x }
+        Err(e) { return Err("compile Err: " + e) }
+    }
+    return expect(p == "\\.txt$", "L1 结尾是 → 转义点")
+}
+
+@test
+fn h_l1_multi() -> Result<i32, String> {
+    var conds: Vec<HrL1Cond> = []
+    conds.push(HrL1Cond { kind: "digits_head", text: "" })
+    conds.push(HrL1Cond { kind: "suffix", text: ".jpg" })
+    let p = hr_l1_compile(conds)?
+    let prog = hr_re_compile(p, false)?
+    let r = hr_re_find(prog, "123.jpg")?
+    var ok = false
+    match r {
+        Some(m) { ok = m.caps[0] == "123.jpg" }
+        None { ok = false }
+    }
+    return expect(ok, "L1 多条件 AND")
+}
+
+@test
+fn h_l2_library() -> Result<i32, String> {
+    let lib = hr_regex_library()
+    return expect(lib.len() >= 5, "模式库 ≥ 5 条")
+}

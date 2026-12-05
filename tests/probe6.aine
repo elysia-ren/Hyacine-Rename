@@ -1,0 +1,407 @@
+// probe6 —— M3 交互强化测试：选择层 / 视图 / 规则批量 / 手动编辑 / Profile
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_script;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+module hr_override;
+module hr_selection;
+module hr_view;
+module hr_ruleops;
+module hr_profile;
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_script
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+import hr_override
+import hr_selection
+import hr_view
+import hr_ruleops
+import hr_profile
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+fn uniq(tag: String) -> String {
+    dir_create("_m3_runs")
+    return "_m3_runs\\" + tag + "_" + f"{now_ms()}"
+}
+
+fn mk_session(tag: String) -> HrSession {
+    let root = uniq(tag)
+    dir_create(root)
+    write_file(root + "\\IMG_1.jpg", "a")
+    write_file(root + "\\IMG_2.jpg", "b")
+    write_file(root + "\\keep.txt", "c")
+    var ses = hr_session_new("NTFS", "\\", "_m3_runs\\j_" + f"{now_ms()}" + ".jsonl")
+    var rules: Vec<HrRule> = []
+    var body = Map.new()
+    body.set("find", "IMG_")
+    body.set("with", "p_")
+    body.set("all", true)
+    rules.push(HrRule { id: "r1", kind: "replace", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: body })
+    return hr_ses_set_rules(hr_ses_load(ses, [root]), rules)
+}
+
+fn row_by_from(ses: HrSession, from: String) -> i64 {
+    var i = 0
+    while i < ses.rows.len() {
+        if ses.rows[i].from_name == from {
+            return ses.rows[i].index
+        }
+        i += 1
+    }
+    return -1
+}
+
+// ---- 选择层（P1）----
+
+@test
+fn m01_select_all_none_invert() -> Result<i32, String> {
+    var ses = mk_session("sel")
+    ses = hr_ses_select_all(ses)
+    if ses.selected.len() != 3 {
+        return Err(f"all 应选 3，得到 {ses.selected.len()}")
+    }
+    ses = hr_ses_select_none(ses)
+    if ses.selected.len() != 0 {
+        return Err("none 应选 0")
+    }
+    ses = hr_ses_select_all(ses)
+    ses = hr_ses_select_invert(ses)
+    if ses.selected.len() != 0 {
+        return Err(f"全选反转应为 0，得到 {ses.selected.len()}")
+    }
+    ses = hr_ses_select_none(ses)
+    var one: Vec<i64> = []
+    one.push(row_by_from(ses, "IMG_1.jpg"))
+    ses.selected = one
+    ses = hr_ses_select_invert(ses)
+    return expect(ses.selected.len() == 2, "invert 单选 → 其余 2")
+}
+
+@test
+fn m02_select_status() -> Result<i32, String> {
+    var ses = mk_session("selst")
+    var st: Vec<String> = []
+    st.push("unchanged")
+    ses = hr_ses_select_status(ses, st)
+    return expect(ses.selected.len() == 1, "按状态选 unchanged → 1 行")
+}
+
+@test
+fn m03_exclude_selected_batch() -> Result<i32, String> {
+    var ses = mk_session("exsel")
+    ses = hr_ses_select_all(ses)
+    // 只保留 IMG_1 选中：none + 单选
+    ses = hr_ses_select_none(ses)
+    var one: Vec<i64> = []
+    one.push(row_by_from(ses, "IMG_1.jpg"))
+    ses.selected = one
+    // 排除 IMG_1 与 keep 之外的 IMG_2：先全选再排除……简化：直接全选后排除选中 = 全排除
+    ses = hr_ses_select_all(ses)
+    ses = hr_ses_exclude_selected(ses)
+    let c = hr_ses_counts(ses.rows)
+    return expect(c.skipped == 3 && ses.selected.len() == 0, "全选批量排除 → 3 skipped，选择清空")
+}
+
+@test
+fn m04_restore_selected() -> Result<i32, String> {
+    var ses = mk_session("restore")
+    var one: Vec<i64> = []
+    one.push(row_by_from(ses, "IMG_1.jpg"))
+    ses.selected = one
+    ses = hr_ses_exclude_selected(ses)
+    ses = hr_ses_select_none(ses)
+    var sel1: Vec<i64> = []
+    sel1.push(row_by_from(ses, "IMG_1.jpg"))
+    ses.selected = sel1
+    ses = hr_ses_restore_selected(ses)
+    let c = hr_ses_counts(ses.rows)
+    return expect(c.skipped == 0, "恢复选中行 → 0 skipped")
+}
+
+// ---- 视图（P2）----
+
+@test
+fn m05_view_status_filter() -> Result<i32, String> {
+    var ses = mk_session("viewst")
+    var v = hr_view_all()
+    var st: Vec<String> = []
+    st.push("unchanged")
+    v.statuses = st
+    v.name = "只看未更改"
+    let vis = hr_view_visible(ses.rows, v, true)
+    return expect(vis.len() == 1, "状态筛选 unchanged → 1 行可见")
+}
+
+@test
+fn m06_view_ext_search() -> Result<i32, String> {
+    var ses = mk_session("viewex")
+    var v = hr_view_all()
+    var ex: Vec<String> = []
+    ex.push("jpg")
+    v.exts = ex
+    let vis = hr_view_visible(ses.rows, v, true)
+    if vis.len() != 2 {
+        return Err(f"扩展名筛选应 2 行，得到 {vis.len()}")
+    }
+    var v2 = hr_view_all()
+    v2.search = "keep"
+    let vis2 = hr_view_visible(ses.rows, v2, true)
+    return expect(vis2.len() == 1, "搜索 keep → 1 行")
+}
+
+@test
+fn m07_named_views() -> Result<i32, String> {
+    var views: Vec<HrView> = []
+    var v = hr_view_all()
+    v.name = "只看问题"
+    var st: Vec<String> = []
+    st.push("collision")
+    st.push("invalid")
+    st.push("reserved")
+    st.push("too_long")
+    v.statuses = st
+    views = hr_view_save(views, v)
+    return expect(hr_view_in_list(views, "只看问题") && views.len() == 1, "命名视图保存")
+}
+
+// ---- 规则批量操作（P3）----
+
+fn two_rules() -> Vec<HrRule> {
+    var rules: Vec<HrRule> = []
+    var b1 = Map.new()
+    b1.set("find", "a")
+    rules.push(HrRule { id: "r1", kind: "replace", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: b1 })
+    var b2 = Map.new()
+    b2.set("find", "b")
+    rules.push(HrRule { id: "r2", kind: "replace", enabled: false, scope_stem: true, scope_ext: false, protect: [], body: b2 })
+    return rules
+}
+
+@test
+fn m08_batch_enable() -> Result<i32, String> {
+    var rules = two_rules()
+    var idx: Vec<i64> = []
+    idx.push(1)
+    let out = hr_ruleops_set_enabled(rules, idx, true)
+    return expect(out[0].enabled && out[1].enabled, "批量启用 r2")
+}
+
+@test
+fn m09_batch_delete_duplicate() -> Result<i32, String> {
+    var rules = two_rules()
+    var idx: Vec<i64> = []
+    idx.push(0)
+    let out = hr_ruleops_delete(rules, idx)
+    if out.len() != 1 || out[0].id != "r2" {
+        return Err("批量删除 r1 失败")
+    }
+    let out2 = hr_ruleops_duplicate(out, 0)
+    return expect(out2.len() == 2 && out2[1].id == "r2_copy" && !out2[1].enabled, "复制 r2 → r2_copy（默认禁用）")
+}
+
+@test
+fn m10_solo_restore() -> Result<i32, String> {
+    var rules = two_rules()
+    var idx: Vec<i64> = []
+    idx.push(0)
+    let s = hr_ruleops_solo(rules, idx)
+    if !s.rules[0].enabled || s.rules[1].enabled {
+        return Err("独奏态：仅 r1 启用")
+    }
+    let back = hr_ruleops_restore(s.rules, s.backup)
+    return expect(back[0].enabled && !back[1].enabled, "退出独奏恢复原状态")
+}
+
+// ---- 手动编辑（A9）----
+
+@test
+fn m11_override_sets_name() -> Result<i32, String> {
+    var ses = mk_session("ov")
+    let i1 = row_by_from(ses, "IMG_1.jpg")
+    ses = hr_ov_set(ses, i1, "手动命名.jpg")
+    var j = 0
+    var to = ""
+    var ov = ""
+    while j < ses.rows.len() {
+        if ses.rows[j].index == i1 {
+            to = ses.rows[j].to_name
+            ov = ses.rows[j].override_to
+        }
+        j += 1
+    }
+    return expect(to == "手动命名.jpg" && ov == "手动命名.jpg", "覆盖生效并标记")
+}
+
+@test
+fn m12_override_validated() -> Result<i32, String> {
+    var ses = mk_session("ovv")
+    let i1 = row_by_from(ses, "IMG_1.jpg")
+    // 非法字符覆盖 → 校验置 invalid
+    ses = hr_ov_set(ses, i1, "bad<name.jpg")
+    var j = 0
+    var st = ""
+    var to = ""
+    while j < ses.rows.len() {
+        if ses.rows[j].index == i1 {
+            st = ses.rows[j].status
+            to = ses.rows[j].to_name
+        }
+        j += 1
+    }
+    return expect(st == "invalid" && to == "bad<name.jpg", "覆盖名走同一校验 → invalid")
+}
+
+@test
+fn m13_override_collision() -> Result<i32, String> {
+    var ses = mk_session("ovc")
+    let i1 = row_by_from(ses, "IMG_1.jpg")
+    let i2 = row_by_from(ses, "IMG_2.jpg")
+    ses = hr_ov_set(ses, i1, "same.txt")
+    ses = hr_ov_set(ses, i2, "same.txt")
+    let c = hr_ses_counts(ses.rows)
+    return expect(c.problems == 2, "两个覆盖同名 → 双方冲突")
+}
+
+@test
+fn m14_override_cleared() -> Result<i32, String> {
+    var ses = mk_session("ovcl")
+    let i1 = row_by_from(ses, "IMG_1.jpg")
+    ses = hr_ov_set(ses, i1, "手动命名.jpg")
+    ses = hr_ov_clear(ses, i1)
+    var j = 0
+    var to = ""
+    while j < ses.rows.len() {
+        if ses.rows[j].index == i1 {
+            to = ses.rows[j].to_name
+        }
+        j += 1
+    }
+    return expect(to == "p_1.jpg", "清除覆盖 → 回到规则结果")
+}
+
+@test
+fn m15_override_in_journal() -> Result<i32, String> {
+    var ses = mk_session("ovj")
+    let i1 = row_by_from(ses, "IMG_1.jpg")
+    ses = hr_ov_set(ses, i1, "final.jpg")
+    ses = hr_ses_apply(ses)
+    var dbg = f"renamed={ses.last_renamed} failed={ses.last_failed}"
+    if !file_exists(ses.roots[0] + "\\final.jpg") {
+        return Err("final.jpg 未生成 " + dbg)
+    }
+    if ses.last_renamed != 2 {
+        return Err(f"renamed 应为 2，得到 {ses.last_renamed}")
+    }
+    return Ok(0)
+}
+
+// ---- Profile（A7）----
+
+@test
+fn m16_profile_roundtrip() -> Result<i32, String> {
+    // 档案目录须每次唯一：固定目录会跨测试/跨运行残留，令"列表应 1"从第二次运行起必败
+    let pd = uniq("prof")
+    dir_create(pd)
+    var rules = two_rules()
+    var body = Map.new()
+    body.set("find", "IMG_")
+    rules.push(HrRule { id: "r3", kind: "replace", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: body })
+    let ok = hr_profile_save(pd, "photos-pro", "测试档案", "NTFS", true, rules)
+    if !ok {
+        return Err("保存失败")
+    }
+    let listed = hr_profile_list(pd)
+    if listed.len() != 1 {
+        return Err(f"列表应 1，得到 {listed.len()}")
+    }
+    let lr = hr_profile_load(pd, "photos-pro")
+    var loaded: Vec<HrRule> = []
+    match lr {
+        Ok(r) { loaded = r }
+        Err(e) { return Err("加载失败: " + e) }
+    }
+    if loaded.len() != 3 {
+        return Err(f"规则数不符: {loaded.len()}")
+    }
+    if loaded[2].kind != "replace" {
+        return Err(f"第 3 条类型不符: {loaded[2].kind}")
+    }
+    return expect(loaded[2].body.len() > 0, "Profile 往返：3 规则还原")
+}
+
+@test
+fn m17_profile_apply_to_session() -> Result<i32, String> {
+    let pd = uniq("profapply")
+    dir_create(pd)
+    var rules = two_rules()
+    var b3 = Map.new()
+    b3.set("find", "keep")
+    b3.set("with", "KEEP")
+    b3.set("all", true)
+    rules.push(HrRule { id: "r3", kind: "replace", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: b3 })
+    hr_profile_save(pd, "档2", "", "NTFS", false, rules)
+    let lr = hr_profile_load(pd, "档2")
+    var loaded: Vec<HrRule> = []
+    match lr {
+        Ok(r) { loaded = r }
+        Err(e) { return Err("加载失败: " + e) }
+    }
+    var ses = mk_session("profapply")
+    ses = hr_ses_set_rules(ses, loaded)
+    var j = 0
+    var to = ""
+    while j < ses.rows.len() {
+        if ses.rows[j].from_name == "keep.txt" {
+            to = ses.rows[j].to_name
+        }
+        j += 1
+    }
+    return expect(to == "KEEP.txt", "Profile 应用到会话（新规则生效）")
+}
+
+@test
+fn m18_profile_missing() -> Result<i32, String> {
+    let pd = uniq("profmissing")
+    dir_create(pd)
+    let r = hr_profile_load(pd, "不存在")
+    var failed = false
+    match r {
+        Ok(x) { failed = false }
+        Err(e) { failed = true }
+    }
+    return expect(failed, "缺失 Profile → Err")
+}

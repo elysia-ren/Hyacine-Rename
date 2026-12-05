@@ -1,0 +1,81 @@
+// probe_realwin —— 真窗口端到端探针（须由 tests/drive_realwin.ps1 外部驱动，不能无头运行）
+// 与 probe5 同一套规则（IMG_ → p_），但走 ui{} 真窗口：路径由驱动写入输入框，
+// 回调由真实按钮点击触发——覆盖无头模型够不着的 D16 真实控件路径
+//（EDIT 取文本 / LISTBOX 清空与追加 / WM_COMMAND → 回调派发 / @global 持锁回写）。
+// 预期（驱动脚本断言）：加载 → 列表 4 行；应用 → IMG_*.jpg 变 p_*.jpg；撤销 → 还原。
+// 运行：aine build-rust tests/probe_realwin.aine，然后
+//       powershell -ExecutionPolicy Bypass -File tests/drive_realwin.ps1 -Exe tests/probe_realwin.exe
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_profile;
+module hr_ruleops;
+module hr_view;
+module hr_selection;
+module hr_override;
+module hr_script;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+module ui_format;
+module ui_actions;
+module ai_bridge;
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_profile
+import hr_ruleops
+import hr_view
+import hr_selection
+import hr_override
+import hr_script
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+import ui_format
+import ui_actions
+import ai_bridge
+
+fn main() {
+    // 日志落相对路径（即驱动进程设定的工作目录），置于扫描根之外
+    g_ses = hr_session_new("NTFS", "\\", "j_realwin_" + f"{now_ms()}" + ".jsonl")
+    var rules: Vec<HrRule> = []
+    var body = Map.new()
+    body.set("find", "IMG_")
+    body.set("with", "p_")
+    body.set("all", true)
+    rules.push(HrRule { id: "r", kind: "replace", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: body })
+    g_ses = hr_ses_set_rules(g_ses, rules)
+    ui {
+        Window("Hyacine realwin probe", 620, 300) {
+            Text("文件夹路径：")
+            Input("", "g_input")
+            Button("加载", "ui_on_load")
+            List("g_list")
+            Button("应用", "ui_on_apply")
+            Button("撤销", "ui_on_undo")
+        }
+    }
+}

@@ -1,0 +1,103 @@
+// hr_ruleops —— P3 规则批量操作：批量启用/禁用/删除/复制 + 独奏模式
+// 纯函数：输入规则列表与行号集合，返回新列表。独奏返回备份供恢复。
+
+fn hr_rule_has_idx(v: Vec<i64>, x: i64) -> bool {
+    var i = 0
+    while i < v.len() {
+        if v[i] == x {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// 批量启用/禁用（indices 为 0 基规则序号）
+fn hr_ruleops_set_enabled(rules: Vec<HrRule>, indices: Vec<i64>, v: bool) -> Vec<HrRule> {
+    var out: Vec<HrRule> = []
+    var i = 0
+    while i < rules.len() {
+        let r = rules[i]
+        if hr_rule_has_idx(indices, i) {
+            out.push(HrRule { id: r.id, kind: r.kind, enabled: v, scope_stem: r.scope_stem, scope_ext: r.scope_ext, protect: r.protect, body: r.body })
+        } else {
+            out.push(r)
+        }
+        i += 1
+    }
+    return out
+}
+
+// 批量删除
+fn hr_ruleops_delete(rules: Vec<HrRule>, indices: Vec<i64>) -> Vec<HrRule> {
+    var out: Vec<HrRule> = []
+    var i = 0
+    while i < rules.len() {
+        if !hr_rule_has_idx(indices, i) {
+            out.push(rules[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+// 复制单条（副本插到原条目之后，id 加后缀，默认禁用以免立即生效）
+fn hr_ruleops_duplicate(rules: Vec<HrRule>, index: i64) -> Vec<HrRule> {
+    var out: Vec<HrRule> = []
+    var i = 0
+    while i < rules.len() {
+        let r = rules[i]
+        out.push(r)
+        if i == index {
+            out.push(HrRule { id: r.id + "_copy", kind: r.kind, enabled: false, scope_stem: r.scope_stem, scope_ext: r.scope_ext, protect: r.protect, body: r.body })
+        }
+        i += 1
+    }
+    return out
+}
+
+// 全部恢复启用（独奏退出的简单形式）
+fn hr_ruleops_enable_all(rules: Vec<HrRule>) -> Vec<HrRule> {
+    var idx: Vec<i64> = []
+    var i = 0
+    while i < rules.len() {
+        idx.push(i)
+        i += 1
+    }
+    return hr_ruleops_set_enabled(rules, idx, true)
+}
+
+// 独奏：仅启用 indices（其余禁用）；返回恢复备份
+struct HrSolo {
+    rules: Vec<HrRule>
+    backup: Vec<bool>
+}
+
+fn hr_ruleops_solo(rules: Vec<HrRule>, indices: Vec<i64>) -> HrSolo {
+    var backup: Vec<bool> = []
+    var out: Vec<HrRule> = []
+    var i = 0
+    while i < rules.len() {
+        backup.push(rules[i].enabled)
+        let want = hr_rule_has_idx(indices, i)
+        out.push(HrRule { id: rules[i].id, kind: rules[i].kind, enabled: want, scope_stem: rules[i].scope_stem, scope_ext: rules[i].scope_ext, protect: rules[i].protect, body: rules[i].body })
+        i += 1
+    }
+    return HrSolo { rules: out, backup: backup }
+}
+
+// 依备份恢复
+fn hr_ruleops_restore(rules: Vec<HrRule>, backup: Vec<bool>) -> Vec<HrRule> {
+    var out: Vec<HrRule> = []
+    var i = 0
+    while i < rules.len() {
+        if i < backup.len() {
+            let r = rules[i]
+            out.push(HrRule { id: r.id, kind: r.kind, enabled: backup[i], scope_stem: r.scope_stem, scope_ext: r.scope_ext, protect: r.protect, body: r.body })
+        } else {
+            out.push(rules[i])
+        }
+        i += 1
+    }
+    return out
+}

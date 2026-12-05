@@ -1,0 +1,103 @@
+// probe8 —— M4.5 AI 桥接测试：hrp-ai/1 协议经 proc_run 直驱侧车
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_script;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+module hr_override;
+module hr_selection;
+module hr_view;
+module hr_ruleops;
+module hr_profile;
+module hr_exif;
+module hr_id3;
+module hr_regexhelper;
+module ai_bridge;
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_script
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+import hr_override
+import hr_selection
+import hr_view
+import hr_ruleops
+import hr_profile
+import hr_exif
+import hr_id3
+import hr_regexhelper
+import ai_bridge
+
+fn SIDECAR() -> String {
+    return "../ai-sidecar/target/release/hyacine-ai.exe"
+}
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+@test
+fn a_protocol_generate_demo() -> Result<i32, String> {
+    var samples: Vec<String> = []
+    samples.push("IMG_4821.jpg")
+    samples.push("IMG_4822.jpg")
+    var exts: Vec<String> = []
+    exts.push("jpg")
+    let req = hr_ai_request("rules", "把 IMG_ 前缀去掉，按日期命名", samples, exts, 1)
+    // 显式 demo：走 Umber 内置假流（协议连通性验证；生产不带 demo 标记）
+    let req_demo = "{\"demo\":true,\"id\":1,\"op\":\"generate\",\"target\":\"rules\",\"nl\":\"test\",\"context\":{}}"
+    let r = hr_ai_call(SIDECAR(), req_demo)
+    if !r.ok {
+        return Err("demo generate 失败: " + r.error)
+    }
+    // 调试：raw 应为侧车 demo 流聚合文本
+    let dbg_raw = f"{r.payload.get("raw").unwrap_or("")}"
+    if dbg_raw.len() == 0 {
+        return Err("demo raw 为空")
+    }
+    return expect(r.payload.get("raw").is_some(), "hrp-ai/1 demo 全链路：delta + final + payload.raw")
+}
+
+@test
+fn a_status_op() -> Result<i32, String> {
+    let r = hr_ai_call(SIDECAR(), "{\"id\":2,\"op\":\"status\"}")
+    if !r.ok {
+        return Err("status 失败: " + r.error)
+    }
+    return expect(r.payload.get("status").is_some(), "status op 返回运行时状态 JSON")
+}
+
+@test
+fn a_not_configured_path() -> Result<i32, String> {
+    // 未配部署且未开 demo → NOT_CONFIGURED（Umber 纪律：绝不静默假数据）
+    var samples: Vec<String> = []
+    let req = hr_ai_request("rules", "测试", samples, [], 3)
+    let r = hr_ai_call(SIDECAR(), req)
+    if !(!r.ok && r.not_configured) {
+        return Err(f"not_configured={r.not_configured} ok={r.ok} err={r.error}")
+    }
+    return Ok(0)
+}

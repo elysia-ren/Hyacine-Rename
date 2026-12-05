@@ -1,0 +1,232 @@
+// hr_cli —— 命令行入口
+// 用法：
+//   hr plan   <root> [--rules f.json] [--profile NTFS|EXT4|FAT32] [--recursive]
+//   hr rename <root> [--rules f.json] [--profile ...] [--journal p.jsonl] [--recursive]
+//   hr undo   <journal.jsonl>
+//   hr verify <journal.jsonl>
+
+// 从动态数组构造规则表（Profile JSON / 语料共用）；arr: Vec<Map> = SD-19 裸容器注解契约（元素动态）
+fn hr_rules_from_val(arr: Vec<Map>) -> Vec<HrRule> {
+    var rules: Vec<HrRule> = []
+    var i = 0
+    while i < arr.len() {
+        let item = arr[i]
+        var m = Map.new()
+        m = item
+        let kind = f"{m.get("kind").unwrap_or("")}"
+        let enabled_s = f"{m.get("enabled").unwrap_or("true")}"
+        var scope_stem = true
+        var scope_ext = false
+        let scope_v = m.get("scope").unwrap_or(Map.new())
+        var scope_m = Map.new()
+        scope_m = scope_v
+        scope_stem = f"{scope_m.get("stem").unwrap_or("true")}" == "true"
+        scope_ext = f"{scope_m.get("ext").unwrap_or("false")}" == "true"
+        var protect: Vec<String> = []
+        let pv = m.get("protect").unwrap_or([])
+        var pi = 0
+        while pi < pv.len() {
+            protect.push(f"{pv[pi]}")
+            pi += 1
+        }
+        let body_v = m.get("body").unwrap_or(Map.new())
+        var body = Map.new()
+        body = body_v
+        // 规则 id：缺省 "r" + 序号（f-string 插值不支持嵌套花括号，故先算后用）
+        var rid = f"{m.get("id").unwrap_or("")}"
+        if rid.len() == 0 {
+            rid = "r" + f"{i}"
+        }
+        rules.push(HrRule {
+            id: rid,
+            kind: kind, enabled: enabled_s == "true",
+            scope_stem: scope_stem, scope_ext: scope_ext,
+            protect: protect, body: body,
+        })
+        i += 1
+    }
+    return rules
+}
+
+fn hr_cli_load_rules(path: String) -> Result<Vec<HrRule>, String> {
+    var rules: Vec<HrRule> = []
+    if path.len() == 0 {
+        return Ok(rules)
+    }
+    let content = read_file(path)
+    if content.len() >= 17 && content[0..17] == "[read_file error:" {
+        return Err("规则文件无法读取: " + path)
+    }
+    let obj = json_decode(content)
+    let arr = obj.get("rules").unwrap_or([])
+    return Ok(hr_rules_from_val(arr))
+}
+
+fn hr_cli_flag(args: Vec<String>, name: String, dft: String) -> String {
+    var i = 0
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return args[i + 1]
+        }
+        i += 1
+    }
+    return dft
+}
+
+fn hr_cli_has(args: Vec<String>, name: String) -> bool {
+    var i = 0
+    while i < args.len() {
+        if args[i] == name {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hr_cli_scan_opt(args: Vec<String>) -> HrScanOptions {
+    var opt = hr_scan_default_options()
+    if hr_cli_has(args, "--recursive") {
+        opt.recursive = true
+    }
+    return opt
+}
+
+fn hr_print_plan(rows: Vec<HrPlanRow>) {
+    var i = 0
+    var ok_n = 0
+    var other = 0
+    while i < rows.len() {
+        let r = rows[i]
+        print(f"[{i}] {r.status} {r.from_name} → {r.to_name} {r.detail}")
+        if r.status == "ok" {
+            ok_n += 1
+        } else {
+            other += 1
+        }
+        i += 1
+    }
+    print(f"—— 共 {rows.len()} 项：{ok_n} 可执行，{other} 需注意")
+}
+
+fn hr_cli_main(args: Vec<String>) -> i32 {
+    if args.len() == 0 {
+        print("用法: hr plan|rename|undo|verify <参数...>")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "plan" || cmd == "rename" {
+        if args.len() < 2 {
+            print("缺少根目录")
+            return 2
+        }
+        var roots: Vec<String> = []
+        roots.push(args[1])
+        let rules_path = hr_cli_flag(args, "--rules", "")
+        let profile = hr_cli_flag(args, "--profile", "NTFS")
+        let sep = hr_cli_flag(args, "--sep", "\\")
+        let journal_path = hr_cli_flag(args, "--journal", "hyacine-journal.jsonl")
+        let opt = hr_cli_scan_opt(args)
+        let rr = hr_cli_load_rules(rules_path)
+        var rules: Vec<HrRule> = []
+        match rr {
+            Ok(r) { rules = r }
+            Err(e) {
+                print("规则加载失败: " + e)
+                return 1
+            }
+        }
+        let fs = hr_fs_preset(profile)
+        let entries = hr_scan_roots(roots, opt, sep)
+        if entries.len() == 0 {
+            print("未找到任何条目")
+            return 1
+        }
+        let rows = hr_build_plan(entries, rules, fs, sep)
+        hr_print_plan(rows)
+        if cmd == "plan" {
+            return 0
+        }
+        // rename：先落日志，后执行
+        let jrows = hr_journal_rows_from_plan(rows)
+        if jrows.len() == 0 {
+            print("无可执行项")
+            return 1
+        }
+        let jid = f"{now()}"
+        let j = hr_journal_make(jid, now(), journal_path, jrows)
+        if !hr_journal_save(j) {
+            print("日志写入失败，已中止（未执行任何重命名）")
+            return 1
+        }
+        let st = hr_exec_apply(j)
+        var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+        match st {
+            Ok(s) { stats = s }
+            Err(e) {
+                print("执行错误: " + e)
+                return 1
+            }
+        }
+        print(stats.log)
+        print(f"—— 完成：重命名 {stats.renamed}，失败 {stats.failed}，两阶段 {stats.two_phase}")
+        print(f"日志: {journal_path}（hr undo {journal_path} 可撤销）")
+        if stats.failed > 0 {
+            return 1
+        }
+        return 0
+    }
+    if cmd == "undo" || cmd == "verify" {
+        if args.len() < 2 {
+            print("缺少日志路径")
+            return 2
+        }
+        let lr = hr_journal_load(args[1])
+        var j = hr_journal_make("", 0, args[1], [])
+        match lr {
+            Ok(j2) { j = j2 }
+            Err(e) {
+                print("日志读取失败: " + e)
+                return 1
+            }
+        }
+        if cmd == "verify" {
+            // 只核对不改动
+            var i = 0
+            var issues = 0
+            while i < j.rows.len() {
+                let r = j.rows[i]
+                if !file_exists(r.to_path) {
+                    print(f"[{i}] 缺失: {r.to_path}")
+                    issues += 1
+                } else if r.size >= 0 && file_size(r.to_path) != r.size {
+                    print(f"[{i}] 大小变化: {r.to_path}")
+                    issues += 1
+                }
+                i += 1
+            }
+            print(f"—— 核对完成：{issues} 项异常")
+            if issues > 0 {
+                return 1
+            }
+            return 0
+        }
+        let st = hr_exec_undo(j)
+        var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+        match st {
+            Ok(s) { stats = s }
+            Err(e) {
+                print("撤销错误: " + e)
+                return 1
+            }
+        }
+        print(stats.log)
+        print(f"—— 撤销完成：还原 {stats.renamed}，跳过 {stats.skipped}，失败 {stats.failed}")
+        if stats.failed > 0 {
+            return 1
+        }
+        return 0
+    }
+    print("未知命令: " + cmd)
+    return 2
+}

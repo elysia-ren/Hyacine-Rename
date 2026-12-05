@@ -1,0 +1,154 @@
+// hr_exif —— JPEG EXIF 提供器（M4 基础集）
+// 支持：APP1 "Exif\0\0" 段；TIFF II/MM 字节序；IFD0 的 Make(0x010F)/Model(0x0110)/DateTime(0x0132)；
+// Exif 子 IFD（0x8769）的 DateTimeOriginal(0x9003)。纯字节算术解析（无位运算）。
+
+// 多字节读取（le = 小端）
+fn hr_b_u16(b: Vec<i64>, off: i64, le: bool) -> i64 {
+    if off < 0 || off + 1 >= b.len() {
+        return -1
+    }
+    if le {
+        return b[off] + b[off + 1] * 256
+    }
+    return b[off] * 256 + b[off + 1]
+}
+
+fn hr_b_u32(b: Vec<i64>, off: i64, le: bool) -> i64 {
+    if off < 0 || off + 3 >= b.len() {
+        return -1
+    }
+    if le {
+        return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216
+    }
+    return b[off] * 16777216 + b[off + 1] * 65536 + b[off + 2] * 256 + b[off + 3]
+}
+
+
+// 定位 JPEG APP1 Exif 段的 TIFF 起点；找不到返回 -1
+fn hr_exif_tiff_off(b: Vec<i64>) -> i64 {
+    var i = 2 // 跳过 SOI
+    while i + 1 < b.len() {
+        if b[i] == 255 && b[i + 1] == 225 {
+            // APP1: 长度含自身 2 字节；TIFF 数据从 i+4 开始，以 "Exif\0\0" 开头
+            let tiff = i + 4
+            if tiff + 6 <= b.len() && b[tiff] == 69 && b[tiff + 1] == 120 && b[tiff + 2] == 105 && b[tiff + 3] == 102 && b[tiff + 4] == 0 && b[tiff + 5] == 0 {
+                return tiff + 6
+            }
+        }
+        if b[i] == 255 && b[i + 1] == 218 {
+            // SOS：进入图像数据
+            return -1
+        }
+        i += 1
+    }
+    return -1
+}
+
+// IFD 查找：命中返回 entry 信息（Map 字段 found/type/count/value_field/entry_base）
+fn hr_ifd_find(b: Vec<i64>, tiff: i64, ifd_off: i64, tag_want: i64, le: bool) -> Map {
+    var out = Map.new()
+    out.set("found", false)
+    out.set("type", 0)
+    out.set("count", 0)
+    out.set("value_field", 0)
+    out.set("entry_base", 0)
+    let cnt = hr_b_u16(b, tiff + ifd_off, le)
+    if cnt < 0 {
+        return out
+    }
+    var i = 0
+    while i < cnt {
+        let base = tiff + ifd_off + 2 + i * 12
+        let tag = hr_b_u16(b, base, le)
+        if tag == tag_want {
+            out.set("found", true)
+            out.set("type", hr_b_u16(b, base + 2, le))
+            out.set("count", hr_b_u32(b, base + 4, le))
+            out.set("value_field", hr_b_u32(b, base + 8, le))
+            out.set("entry_base", base)
+            return out
+        }
+        i += 1
+    }
+    return out
+}
+
+// ASCII 值读取：count ≤ 4 内联于 entry 第 8 字节起；> 4 时 value_field 为偏移
+fn hr_ifd_ascii(b: Vec<i64>, tiff: i64, le: bool, e: Map) -> String {
+    let count = e.get("count").unwrap_or(0)
+    let eb = e.get("entry_base").unwrap_or(0)
+    if count <= 0 {
+        return ""
+    }
+    if count <= 4 {
+        var out = ""
+        var i = 0
+        while i < count {
+            let by = hr_b_u16(b, eb + 8 + i, le) % 256
+            if by <= 0 {
+                break
+            }
+            var one: Vec<i64> = []
+            one.push(by)
+            out = out + bytes_to_string(one)
+            i += 1
+        }
+        return out
+    }
+    let off = e.get("value_field").unwrap_or(0)
+    return hr_b_ascii(b, tiff + off, count)
+}
+
+// 提供器入口：%exif:KEY% —— None = 缺值
+fn hr_exif_get(path: String, key: String) -> Option<String> {
+    var want = 0
+    var in_exif_ifd = false
+    if key == "Make" {
+        want = 0x010F
+    } else if key == "Model" {
+        want = 0x0110
+    } else if key == "DateTime" {
+        want = 0x0132
+    } else if key == "DateTimeOriginal" {
+        want = 0x9003
+        in_exif_ifd = true
+    } else {
+        return None
+    }
+    let b = read_bytes(path)
+    if b.len() < 16 {
+        return None
+    }
+    let tiff = hr_exif_tiff_off(b)
+    if tiff < 0 {
+        return None
+    }
+    let bo0 = b[tiff]
+    let bo1 = b[tiff + 1]
+    var le = true
+    if bo0 == 77 && bo1 == 77 {
+        le = false
+    } else if !(bo0 == 73 && bo1 == 73) {
+        return None
+    }
+    let ifd0_off = hr_b_u32(b, tiff + 4, le)
+    var target_off = ifd0_off
+    if in_exif_ifd {
+        let e0 = hr_ifd_find(b, tiff, ifd0_off, 0x8769, le)
+        let found = e0.get("found").unwrap_or(false)
+        if !found {
+            return None
+        }
+        target_off = e0.get("value_field").unwrap_or(0)
+    }
+    let e = hr_ifd_find(b, tiff, target_off, want, le)
+    let found = e.get("found").unwrap_or(false)
+    if !found {
+        return None
+    }
+    let s = hr_ifd_ascii(b, tiff, le, e)
+    if s.len() == 0 {
+        return None
+    }
+    return Some(s)
+}

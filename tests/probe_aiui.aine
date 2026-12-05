@@ -1,0 +1,127 @@
+// probe_aiui —— AI 助手接入 UI 层验证（headless 直驱回调，M2 窗口接线）
+// 断言：侧车缺失提示 / demo 假流生成链路（协议连通 + 空规则预览）/ 未配置引导 /
+//       空应用拦截 / 预览规则组确认入会话（重命名仍走既有 [应用] 管线）。
+// 侧车路径用显式覆盖（g_ai_sidecar），不依赖候选探测 → 任何 cwd 下结果确定。
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_profile;
+module hr_ruleops;
+module hr_view;
+module hr_selection;
+module hr_override;
+module hr_script;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+module ui_format;
+module ui_actions;
+module ai_bridge;
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_profile
+import hr_ruleops
+import hr_view
+import hr_selection
+import hr_override
+import hr_script
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+import ui_format
+import ui_actions
+import ai_bridge
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+fn reset_ai(sidecar: String, demo: bool) {
+    g_ses = hr_session_new("NTFS", "\\", "_aiui_runs\\j_" + f"{now_ms()}" + ".jsonl")
+    g_ai_input = 0
+    g_ai_sidecar = sidecar
+    g_ai_demo = demo
+    g_ai_rules = []
+    g_ai_last_msg = ""
+}
+
+@test
+fn a_sidecar_missing_hint() -> Result<i32, String> {
+    reset_ai("_no_such_dir\\hyacine-ai.exe", false)
+    ui_on_ai_generate()
+    if g_ai_last_msg != "AI 侧车缺失" {
+        return Err(f"last_msg={g_ai_last_msg}")
+    }
+    return expect(g_ai_rules.len() == 0, "侧车缺失 → 提示且不产出规则")
+}
+
+@test
+fn a_demo_generate_chain() -> Result<i32, String> {
+    reset_ai("../ai-sidecar/target/release/hyacine-ai.exe", true)
+    ui_on_ai_generate()
+    // demo 假流只有固定文本（rules=null）→ 协议链路通，但无可用规则组
+    if g_ai_last_msg != "AI 未返回可用规则组" {
+        return Err(f"last_msg={g_ai_last_msg}")
+    }
+    return expect(g_ai_rules.len() == 0, "demo 生成链路：侧车可达 + 空规则预览")
+}
+
+@test
+fn a_not_configured_guidance() -> Result<i32, String> {
+    reset_ai("../ai-sidecar/target/release/hyacine-ai.exe", false)
+    ui_on_ai_generate()
+    if g_ai_last_msg != "AI 生成失败" {
+        return Err(f"last_msg={g_ai_last_msg}")
+    }
+    return expect(g_ai_rules.len() == 0, "未配置 → 生成失败 + 引导（绝不静默假数据）")
+}
+
+@test
+fn a_apply_empty_blocked() -> Result<i32, String> {
+    reset_ai("", false)
+    ui_on_ai_apply()
+    return expect(g_ai_last_msg == "尚无 AI 生成规则", "空应用拦截")
+}
+
+@test
+fn a_apply_rules_into_session() -> Result<i32, String> {
+    reset_ai("", false)
+    var body = Map.new()
+    body.set("find", "IMG_")
+    body.set("with", "p_")
+    body.set("all", true)
+    var rules: Vec<HrRule> = []
+    rules.push(HrRule { id: "ai1", kind: "replace", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: body })
+    g_ai_rules = rules
+    ui_on_ai_apply()
+    if g_ai_last_msg != "AI 规则已入会话" {
+        return Err(f"last_msg={g_ai_last_msg}")
+    }
+    return expect(g_ses.rules.len() == 1, "预览规则组确认入会话（1 条）")
+}

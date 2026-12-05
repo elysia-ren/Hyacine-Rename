@@ -1,0 +1,223 @@
+module hr_text;
+module hr_regexlite;
+import hr_text
+import hr_regexlite
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+fn find_ok(pattern: String, ci: bool, s: String) -> RMatch {
+    var out = RMatch { start: -1, end: -1, caps: [] }
+    let pr = hr_re_compile(pattern, ci)
+    match pr {
+        Ok(prog) {
+            let rr = hr_re_find(prog, s)
+            match rr {
+                Ok(mr) {
+                    match mr {
+                        Some(m) { out = m }
+                        None { out = RMatch { start: -1, end: -1, caps: [] } }
+                    }
+                }
+                Err(e) { out = RMatch { start: -1, end: -1, caps: [] } }
+            }
+        }
+        Err(e) { out = RMatch { start: -1, end: -1, caps: [] } }
+    }
+    return out
+}
+
+fn find_none(pattern: String, ci: bool, s: String) -> bool {
+    var out = false
+    let pr = hr_re_compile(pattern, ci)
+    match pr {
+        Ok(prog) {
+            let rr = hr_re_find(prog, s)
+            match rr {
+                Ok(mr) {
+                    match mr {
+                        Some(m) { out = false }
+                        None { out = true }
+                    }
+                }
+                Err(e) { out = false }
+            }
+        }
+        Err(e) { out = false }
+    }
+    return out
+}
+
+@test
+fn x_literal() -> Result<i32, String> {
+    let m = find_ok("IMG_", false, "IMG_4821.jpg")
+    return expect(m.start == 0 && m.end == 4 && m.caps[0] == "IMG_", "字面量匹配")
+}
+
+@test
+fn x_dot_star() -> Result<i32, String> {
+    let m = find_ok("^IMG_.*\\.jpg$", false, "IMG_4821.jpg")
+    return expect(m.end == 12 && m.caps[0] == "IMG_4821.jpg", "锚点+.*+转义点")
+}
+
+@test
+fn x_group_capture() -> Result<i32, String> {
+    let m = find_ok("^IMG_(\\d+)$", false, "IMG_4821")
+    return expect(m.caps[1] == "4821", "捕获组 \\d+")
+}
+
+@test
+fn x_alt() -> Result<i32, String> {
+    let p = hr_re_compile("^(a|b|c)x$", false)?
+    let r1 = hr_re_find(p, "bx")?
+    let r2 = hr_re_find(p, "dx")?
+    var ok1 = false
+    match r1 {
+        Some(m) { ok1 = m.caps[1] == "b" }
+        None { ok1 = false }
+    }
+    var none2 = false
+    match r2 {
+        Some(m) { none2 = false }
+        None { none2 = true }
+    }
+    return expect(ok1 && none2, "或分支")
+}
+
+@test
+fn x_class_range() -> Result<i32, String> {
+    let m = find_ok("[A-Z]{2,3}-\\d{3}", false, "xx AB-123 yy")
+    return expect(m.caps[0] == "AB-123", "字符类区间 + {n,m}")
+}
+
+@test
+fn x_lazy() -> Result<i32, String> {
+    let g = find_ok("\\((.+?)\\)", false, "a(x)b(y)")
+    return expect(g.caps[1] == "x", "懒惰组取第一段")
+}
+
+@test
+fn x_ci() -> Result<i32, String> {
+    let m = find_ok("photo", true, "My_PhOTO_File")
+    return expect(m.start == 3 && m.end == 8 && m.caps[0] == "PhOTO", "大小写无关")
+}
+
+@test
+fn x_class_neg() -> Result<i32, String> {
+    let m = find_ok("[^0-9]+", false, "123abc456")
+    return expect(m.caps[0] == "abc", "否定字符类")
+}
+
+@test
+fn x_replace() -> Result<i32, String> {
+    let p = hr_re_compile("^IMG_(\\d+)\\.jpg$", false)?
+    let out = hr_re_replace(p, "IMG_4821.jpg", "shot-$1.jpg", false)?
+    let out2 = hr_re_replace(hr_re_compile("o", false)?, "foo boo", "0", true)?
+    return expect(out == "shot-4821.jpg" && out2 == "f00 b00", "替换 $1 与全局替换")
+}
+
+@test
+fn x_repeat_nm() -> Result<i32, String> {
+    let p = hr_re_compile("^a{2,3}$", false)?
+    let r1 = hr_re_find(p, "aa")?
+    let r2 = hr_re_find(p, "aaa")?
+    let r3 = hr_re_find(p, "a")?
+    var ok = false
+    match r1 {
+        Some(m) { ok = true }
+        None { ok = false }
+    }
+    var ok2 = false
+    match r2 {
+        Some(m) { ok2 = true }
+        None { ok2 = false }
+    }
+    var ok3 = true
+    match r3 {
+        Some(m) { ok3 = false }
+        None { ok3 = true }
+    }
+    return expect(ok && ok2 && ok3, "{2,3} 边界")
+}
+
+@test
+fn x_plus() -> Result<i32, String> {
+    let p = hr_re_compile("^a+b$", false)?
+    let r = hr_re_find(p, "aaab")?
+    var ok = false
+    match r {
+        Some(m) { ok = true }
+        None { ok = false }
+    }
+    let r0 = hr_re_find(p, "b")?
+    var ok0 = true
+    match r0 {
+        Some(m) { ok0 = false }
+        None { ok0 = true }
+    }
+    return expect(ok && ok0, "加号至少一次")
+}
+
+@test
+fn x_opt() -> Result<i32, String> {
+    let p = hr_re_compile("^colou?r$", false)?
+    let r1 = hr_re_find(p, "color")?
+    let r2 = hr_re_find(p, "colour")?
+    var ok = true
+    match r1 {
+        Some(m) { ok = ok && true }
+        None { ok = false }
+    }
+    match r2 {
+        Some(m) { ok = ok && true }
+        None { ok = false }
+    }
+    return expect(ok, "可选 ?")
+}
+
+@test
+fn x_w_fence() -> Result<i32, String> {
+    let m = find_ok("\\w+@\\w+\\.com", false, "contact: user@mail.com!")
+    return expect(m.caps[0] == "user@mail.com", "\\w 简写")
+}
+
+@test
+fn x_paren_nocap() -> Result<i32, String> {
+    let m = find_ok("^(?:ab)+c$", false, "ababc")
+    return expect(m.end == 5 && m.caps.len() == 1, "非捕获组")
+}
+
+@test
+fn x_catastrophic_guard() -> Result<i32, String> {
+    let r = hr_re_compile("^(a+)+$", false)
+    var guarded = false
+    match r {
+        Ok(prog) {
+            let rr = hr_re_find(prog, "aaaaaaaaaaaaaaaaaaaaaaaaab")
+            match rr {
+                Ok(mr) {
+                    // 无论匹配与否，只要不卡死即通过（预算保护）
+                    guarded = true
+                }
+                Err(e) { guarded = true }
+            }
+        }
+        Err(e) { guarded = true }
+    }
+    return expect(guarded, "嵌套量词不卡死（预算保护）")
+}
+
+@test
+fn x_err_syntax() -> Result<i32, String> {
+    let r = hr_re_compile("a(b", false)
+    var got_err = false
+    match r {
+        Ok(prog) { got_err = false }
+        Err(e) { got_err = true }
+    }
+    return expect(got_err, "语法错误返回 Err")
+}

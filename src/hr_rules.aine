@@ -1,0 +1,437 @@
+// hr_rules —— 规则系统（Hyacine Rename）
+// R01 查找替换 / R02 大小写 / R03 插入 / R04 删除 / R05 修剪 / R06 序列编号
+// R07 扩展名 / R08 净化 / R09 模板 / R10 移动到子目录 / R11 CSV 映射
+// RuleSpec.body 为动态 Map（Profile JSON 直通）；protect 为后校验。
+
+// ---- 上下文与规则结构 ----
+
+struct HrRule {
+    id: String
+    kind: String
+    enabled: bool
+    scope_stem: bool
+    scope_ext: bool
+    protect: Vec<String>
+    body: Map
+}
+
+struct HrCtx {
+    index: i64       // 当前规则序号计数（规划期按排序键预分配）
+    folder_index: i64
+    dir: String
+    sep: String
+    fs: HrFs
+}
+
+// ---- 动态 Map 取值助手（json_decode 直通）----
+
+fn hr_bstr(body: Map, key: String, dft: String) -> String {
+    return f"{body.get(key).unwrap_or(dft)}"
+}
+
+fn hr_bbool(body: Map, key: String, dft: bool) -> bool {
+    let s = f"{body.get(key).unwrap_or(dft)}"
+    if s == "true" {
+        return true
+    }
+    if s == "false" {
+        return false
+    }
+    return dft
+}
+
+fn hr_bint(body: Map, key: String, dft: i64) -> i64 {
+    let s = f"{body.get(key).unwrap_or(dft)}"
+    let v = hr_parse_int(s)
+    if v == -1 && s != "-1" {
+        return dft
+    }
+    return v
+}
+
+// ---- 词拆分（R02 用：按非字母数字切分）----
+
+fn hr_words(s: String) -> Vec<String> {
+    var out: Vec<String> = []
+    var cur = ""
+    var i = 0
+    while i < s.len() {
+        let cp = s.codepoint_at(i)
+        if hr_is_word_cp(cp) {
+            cur = cur + s[i..i + 1]
+        } else {
+            if cur.len() > 0 {
+                out.push(cur)
+                cur = ""
+            }
+        }
+        i += 1
+    }
+    if cur.len() > 0 {
+        out.push(cur)
+    }
+    return out
+}
+
+fn hr_capitalize(s: String) -> String {
+    if s.len() == 0 {
+        return s
+    }
+    let first = hr_upper(s[0..1])
+    return first + hr_lower(s[1..s.len()])
+}
+
+// ---- R05 修剪 ----
+
+fn hr_apply_trim(s: String, body: Map) -> String {
+    var out = s
+    let do_ws = hr_bbool(body, "whitespace", true)
+    let collapse = hr_bbool(body, "collapse_spaces", false)
+    let chars = hr_bstr(body, "chars", "")
+    if do_ws {
+        out = out.trim()
+    }
+    if chars.len() > 0 {
+        var i = 0
+        while i < chars.len() {
+            let c = chars[i..i + 1]
+            while out.len() > 0 && out[0..1] == c {
+                out = out[1..out.len()]
+            }
+            while out.len() > 0 && out[out.len() - 1..out.len()] == c {
+                out = out[0..out.len() - 1]
+            }
+            i += 1
+        }
+    }
+    if collapse {
+        var acc = ""
+        var prev_space = false
+        var i = 0
+        while i < out.len() {
+            let c = out[i..i + 1]
+            let is_sp = c == " " || c == "\n"
+            if is_sp {
+                if !prev_space {
+                    acc = acc + " "
+                }
+            } else {
+                acc = acc + c
+            }
+            prev_space = is_sp
+            i += 1
+        }
+        out = acc.trim()
+    }
+    return out
+}
+
+// ---- R08 净化 ----
+
+fn hr_apply_sanitise(s: String, body: Map, fs: HrFs) -> String {
+    var out = s
+    let do_illegal = hr_bbool(body, "illegal", true)
+    let collapse = hr_bbool(body, "collapse_spaces", false)
+    let trim_dots = hr_bbool(body, "trim_dots_spaces", false)
+    let replacement = hr_bstr(body, "replacement", "_")
+    if do_illegal {
+        var acc = ""
+        var i = 0
+        while i < out.len() {
+            let cp = out.codepoint_at(i)
+            var bad = false
+            var j = 0
+            while j < fs.illegal.len() {
+                if cp == fs.illegal.codepoint_at(j) {
+                    bad = true
+                }
+                j += 1
+            }
+            if bad {
+                acc = acc + replacement
+            } else {
+                acc = acc + out[i..i + 1]
+            }
+            i += 1
+        }
+        out = acc
+    }
+    if collapse {
+        var acc = ""
+        var prev_space = false
+        var i = 0
+        while i < out.len() {
+            let c = out[i..i + 1]
+            let is_sp = c == " "
+            if is_sp {
+                if !prev_space {
+                    acc = acc + " "
+                }
+            } else {
+                acc = acc + c
+            }
+            prev_space = is_sp
+            i += 1
+        }
+        out = acc
+    }
+    if trim_dots {
+        out = out.trim()
+        while out.len() > 0 && (out[out.len() - 1..out.len()] == "." ) {
+            out = out[0..out.len() - 1]
+        }
+        while out.len() > 0 && out[0..1] == "." {
+            out = out[1..out.len()]
+        }
+    }
+    return out
+}
+
+// ---- 单条规则应用（对给定字符串；scope 由调用方分别对 stem/ext 调用）----
+
+fn hr_apply_body(rule: HrRule, target: String, ctx: HrCtx) -> Result<String, String> {
+    var s = target
+    let kind = rule.kind
+    let body = rule.body
+    if kind == "replace" {
+        let find = hr_bstr(body, "find", "")
+        let with = hr_bstr(body, "with", "")
+        let regex = hr_bbool(body, "regex", false)
+        let cs = hr_bbool(body, "case_sensitive", false)
+        let all = hr_bbool(body, "all", true)
+        if find.len() == 0 {
+            return Ok(s)
+        }
+        if regex {
+            let pr = hr_re_compile(find, !cs)
+            match pr {
+                Ok(prog) {
+                    return hr_re_replace(prog, s, with, all)
+                }
+                Err(e) {
+                    return Err("正则错误: " + e)
+                }
+            }
+        }
+        // 文本模式统一走 regexlite 字面量（统一 ci 语义）
+        let pr = hr_re_compile(hr_escape_re(find), !cs)
+        match pr {
+            Ok(prog) {
+                return hr_re_replace(prog, s, with, all)
+            }
+            Err(e) {
+                return Err("正则错误: " + e)
+            }
+        }
+    }
+    if kind == "case" {
+        return Ok(hr_apply_case(s, hr_bstr(body, "style", "lower")))
+    }
+    if kind == "insert" {
+        let text = hr_bstr(body, "text", "")
+        let at = hr_bstr(body, "at", "suffix")
+        let v = hr_expand_tokens(text, s, s, "", ctx)
+        var ins = ""
+        match v {
+            Ok(x) { ins = x }
+            Err(e) { return Err(e) }
+        }
+        if at == "prefix" {
+            return Ok(ins + s)
+        }
+        if at == "index" {
+            let idx = hr_bint(body, "index", 0)
+            if idx < 0 {
+                if s.len() + idx < 0 {
+                    return Ok(ins + s)
+                }
+                let cut = s.len() + idx
+                return Ok(s[0..cut] + ins + s[cut..s.len()])
+            }
+            if idx >= s.len() {
+                return Ok(s + ins)
+            }
+            return Ok(s[0..idx] + ins + s[idx..s.len()])
+        }
+        if at == "before" || at == "after" {
+            let marker = hr_bstr(body, "marker", "")
+            if marker.len() == 0 {
+                return Err("插入标记为空")
+            }
+            let all = hr_bbool(body, "all", false)
+            // 用替换实现（marker → marker+ins / ins+marker）
+            if at == "before" {
+                if all {
+                    return Ok(hr_replace_all(s, marker, ins + marker))
+                }
+                return Ok(hr_replace_first(s, marker, ins + marker))
+            }
+            if all {
+                return Ok(hr_replace_all(s, marker, marker + ins))
+            }
+            return Ok(hr_replace_first(s, marker, marker + ins))
+        }
+        return Ok(s + ins)
+    }
+    if kind == "remove" {
+        let what = hr_bstr(body, "what", "chars")
+        if what == "chars" {
+            let chars = hr_bstr(body, "chars", "")
+            var acc = ""
+            var i = 0
+            while i < s.len() {
+                let c = s[i..i + 1]
+                if chars.contains(c) {
+                    // 命中，跳过
+                } else {
+                    acc = acc + c
+                }
+                i += 1
+            }
+            return Ok(acc)
+        }
+        if what == "word" {
+            let word = hr_bstr(body, "word", "")
+            let all = hr_bbool(body, "all", true)
+            if word.len() == 0 {
+                return Ok(s)
+            }
+            if all {
+                return Ok(hr_replace_all(s, word, ""))
+            }
+            return Ok(hr_replace_first(s, word, ""))
+        }
+        if what == "range" {
+            let from = hr_bint(body, "from", 0)
+            let to = hr_bint(body, "to", 0)
+            // 1 基闭区间；负数从尾部倒数
+            var f = from
+            var t = to
+            if f < 0 {
+                f = s.len() + f + 1
+            }
+            if t < 0 {
+                t = s.len() + t + 1
+            }
+            if f < 1 {
+                f = 1
+            }
+            if t > s.len() {
+                t = s.len()
+            }
+            if t < f {
+                return Ok(s)
+            }
+            return Ok(s[0..f - 1] + s[t..s.len()])
+        }
+        if what == "digits" {
+            var acc = ""
+            var i = 0
+            while i < s.len() {
+                let cp = s.codepoint_at(i)
+                if !(cp >= 48 && cp <= 57) {
+                    acc = acc + s[i..i + 1]
+                }
+                i += 1
+            }
+            return Ok(acc)
+        }
+        if what == "duplicates" {
+            let text = hr_bstr(body, "text", "")
+            if text.len() == 0 {
+                return Ok(s)
+            }
+            // 折叠连续重复：text,text,text → text
+            var doubled = text + text
+            var out = s
+            var guard = 0
+            while out.contains(doubled) && guard < 1000 {
+                out = hr_replace_all(out, doubled, text)
+                doubled = doubled + text
+                guard += 1
+            }
+            return Ok(out)
+        }
+        return Ok(s)
+    }
+    if kind == "trim" {
+        return Ok(hr_apply_trim(s, body))
+    }
+    if kind == "extension" {
+        let mode = hr_bstr(body, "mode", "lower")
+        if mode == "lower" {
+            return Ok(hr_lower(s))
+        }
+        if mode == "upper" {
+            return Ok(hr_upper(s))
+        }
+        if mode == "remove" {
+            return Ok("")
+        }
+        if mode == "set" {
+            return Ok(hr_bstr(body, "ext", ""))
+        }
+        if mode == "fill" {
+            if s.len() == 0 {
+                return Ok(hr_bstr(body, "ext", ""))
+            }
+            return Ok(s)
+        }
+        return Ok(s)
+    }
+    if kind == "sanitise" {
+        return Ok(hr_apply_sanitise(s, body, ctx.fs))
+    }
+    // R09/R10 的 token 在调用方（需要 name/stem/ext 全量信息）
+    // R06/R11 同理在调用方
+    return Err("规则类型 " + kind + " 需要调用方处理")
+}
+
+// 保护名单后校验：旧名中的每个 protect 模式必须仍能在新名中匹配
+fn hr_protect_ok(protect: Vec<String>, old: String, new: String) -> bool {
+    var i = 0
+    while i < protect.len() {
+        let p = protect[i]
+        if p.len() == 0 {
+            i += 1
+            continue
+        }
+        var star = -1
+        var j = 0
+        while j < p.len() {
+            if p[j..j + 1] == "*" {
+                star = j
+            }
+            j += 1
+        }
+        if star < 0 {
+            // 旧名本就不含该串 → 无可保护，跳过
+            if !old.contains(p) {
+                i += 1
+                continue
+            }
+            if !new.contains(p) {
+                return false
+            }
+        } else {
+            let pre = p[0..star]
+            let suf = p[star + 1..p.len()]
+            if pre.len() > 0 && !old.contains(pre) {
+                i += 1
+                continue
+            }
+            if suf.len() > 0 && !old.contains(suf) {
+                i += 1
+                continue
+            }
+            if pre.len() > 0 && !new.contains(pre) {
+                return false
+            }
+            if suf.len() > 0 && !new.contains(suf) {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}

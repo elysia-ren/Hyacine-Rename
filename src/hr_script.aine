@@ -1,0 +1,83 @@
+// hr_script —— R12 Aine 脚本规则（hrp/1 子进程批处理协议）
+// 协议：引擎把行数组 JSON 化写入子进程 stdin；
+//   子进程 = `aine run <script> -- hrp1`，脚本模板（script_templates/wrapper）读取一行请求、
+//   逐行调用脚本内 fn rename(ctx: Map) -> string、输出一行 JSON 结果。
+// 脚本契约：fn rename(ctx: Map) -> string；ctx 字段 name/ext/dir/index/folder_index/size/mtime。
+
+struct HrScriptCfg {
+    script_path: String   // 用户脚本（含 fn rename 定义 + hrp1 主循环模板）
+    aine_exe: String      // aine.exe 路径（随包；开发期为工具链路径）
+    batch_size: i64       // 每批行数（默认 500）
+}
+
+fn hr_script_cfg(body: Map) -> HrScriptCfg {
+    let path = hr_bstr(body, "script_path", "")
+    let aine = hr_bstr(body, "aine_path", "aine")
+    let bs = hr_bint(body, "batch_size", 500)
+    return HrScriptCfg { script_path: path, aine_exe: aine, batch_size: bs }
+}
+
+// 单批执行：rows 的 name 数组 + 对应 index 数组 → 结果名数组（error 时该行为空串）
+fn hr_script_batch(cfg: HrScriptCfg, names: Vec<String>, dirs: Vec<String>, exts: Vec<String>, idxs: Vec<i64>) -> Result<Vec<String>, String> {
+    // 构造请求 JSON（手工拼装以控制字段顺序；name/dir 需转义反斜杠与引号）
+    var req = "{\"rows\":["
+    var i = 0
+    while i < names.len() {
+        if i > 0 {
+            req = req + ","
+        }
+        let nm = hr_json_escape(names[i])
+        let dr = hr_json_escape(dirs[i])
+        let ex = hr_json_escape(exts[i])
+        req = req + "{\"i\":" + f"{idxs[i]}" + ",\"name\":\"" + nm + "\",\"dir\":\"" + dr + "\",\"ext\":\"" + ex + "\"}"
+        i += 1
+    }
+    req = req + "],\"params\":{}}"
+    // 子进程：aine run <script> -- hrp1（"--" 由子进程侧过滤）
+    var args: Vec<String> = []
+    args.push("run")
+    args.push(cfg.script_path)
+    args.push("--")
+    args.push("hrp1")
+    let r = proc_run(cfg.aine_exe, args, req)
+    let exit = hr_parse_int(f"{r.get("exit").unwrap_or("0")}")
+    if exit != 0 {
+        let out = f"{r.get("stdout").unwrap_or("")}"
+        return Err("脚本进程退出码 " + f"{exit}" + ": " + out)
+    }
+    let out_raw = f"{r.get("stdout").unwrap_or("")}"
+    // 子进程 stdout：一行 JSON {"results":[{"i":0,"name":"...","error":null},...]}
+    // 解析：直接按顺序取 results 数组的 name 字段（与请求顺序一一对应）
+    let resp = json_decode(out_raw)
+    let arr = resp.get("results").unwrap_or([])
+    if arr.len() != names.len() {
+        return Err("结果行数不符")
+    }
+    var out_names: Vec<String> = []
+    var k = 0
+    while k < arr.len() {
+        let item = arr[k]
+        let nm = f"{item.get("name").unwrap_or("")}"
+        out_names.push(nm)
+        k += 1
+    }
+    return Ok(out_names)
+}
+
+// JSON 字符串转义（" \ 与控制字符）
+fn hr_json_escape(s: String) -> String {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        let c = s[i..i + 1]
+        if c == "\"" {
+            out = out + "\\\""
+        } else if c == "\\" {
+            out = out + "\\\\"
+        } else {
+            out = out + c
+        }
+        i += 1
+    }
+    return out
+}

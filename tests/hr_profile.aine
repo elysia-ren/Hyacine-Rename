@@ -1,0 +1,78 @@
+// hr_profile —— A7 Profile 管理：保存 / 加载 / 列出 / 应用到会话
+// 磁盘格式 M3 为 JSON（.hrprof.json）；TOML 表达列为 1.0 待办（Aine 标准库暂无 TOML 解析）。
+
+struct HrProfileFile {
+    name: String
+    description: String
+    fs: String
+    recursive: bool
+    rules: Vec<HrRule>
+}
+
+fn hr_profile_path(dir: String, pname: String) -> String {
+    return dir + "\\" + pname + ".hrprof.json"
+}
+
+// HrRule → 动态 Map（json_encode 不支持 struct）
+fn hr_rule_to_map(r: HrRule) -> Map {
+    var m = Map.new()
+    m.set("id", r.id)
+    m.set("kind", r.kind)
+    m.set("enabled", r.enabled)
+    var scope = Map.new()
+    scope.set("stem", r.scope_stem)
+    scope.set("ext", r.scope_ext)
+    m.set("scope", scope)
+    var prot: Vec<String> = []
+    var pi = 0
+    while pi < r.protect.len() {
+        prot.push(r.protect[pi])
+        pi += 1
+    }
+    if prot.len() > 0 {
+        m.set("protect", prot)
+    }
+    m.set("body", r.body)
+    return m
+}
+
+fn hr_profile_save(dir: String, pname: String, description: String, fs: String, recursive: bool, rules: Vec<HrRule>) -> bool {
+    var m = Map.new()
+    m.set("name", pname)
+    m.set("description", description)
+    m.set("fs", fs)
+    m.set("recursive", recursive)
+    var arr: Vec<Map> = []
+    var i = 0
+    while i < rules.len() {
+        arr.push(hr_rule_to_map(rules[i]))
+        i += 1
+    }
+    m.set("rules", arr)
+    return write_file(hr_profile_path(dir, pname), json_encode(m))
+}
+
+fn hr_profile_list(dir: String) -> Vec<String> {
+    var out: Vec<String> = []
+    let names = file_list(dir)
+    var i = 0
+    while i < names.len() {
+        let n = names[i]
+        let suffix = ".hrprof.json"
+        if n.len() > suffix.len() && n[n.len() - suffix.len()..n.len()] == suffix {
+            out.push(n[0..n.len() - suffix.len()])
+        }
+        i += 1
+    }
+    return out
+}
+
+fn hr_profile_load(dir: String, pname: String) -> Result<Vec<HrRule>, String> {
+    let content = read_file(hr_profile_path(dir, pname))
+    if content.len() >= 17 && content[0..17] == "[read_file error:" {
+        return Err("Profile 文件无法读取: " + pname)
+    }
+    let obj = json_decode(content)
+    let arr = obj.get("rules").unwrap_or([])
+    return Ok(hr_rules_from_val(arr))
+}

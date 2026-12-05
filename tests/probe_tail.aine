@@ -1,0 +1,11 @@
+module hr_text;
+import hr_text
+
+fn main() {
+    var req = "{\"context\":{"
+    req = req + "}"
+    print(f"len={req.len()} req={req}")
+    var req2 = "{\"id\":3,\"nl\":\"x\",\"context\":{}"
+    req2 = req2 + "}"
+    print(f"len2={req2.len()} req2={req2}")
+}

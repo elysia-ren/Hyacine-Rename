@@ -1,0 +1,105 @@
+// hr_selection —— P1 选择层（UI 态：selected 集合，不进日志）
+// 全选/全不选/反选/按状态选；选择 → 批量排除/恢复（一次重规划）。
+// hr_selection —— P1 选择层（UI 态：selected 集合，不进日志）
+// 全选/全不选/反选/按状态选；选择 → 批量排除/恢复（一次重规划）。
+
+// 集合包含判断
+fn hr_sel_has(v: Vec<i64>, x: i64) -> bool {
+    var i = 0
+    while i < v.len() {
+        if v[i] == x {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hr_ses_select_all(ses: HrSession) -> HrSession {
+    var s2 = ses
+    var sel: Vec<i64> = []
+    var i = 0
+    while i < s2.rows.len() {
+        sel.push(s2.rows[i].index)
+        i += 1
+    }
+    s2.selected = sel
+    return s2
+}
+
+fn hr_ses_select_none(ses: HrSession) -> HrSession {
+    var s2 = ses
+    s2.selected = []
+    return s2
+}
+
+fn hr_ses_select_invert(ses: HrSession) -> HrSession {
+    var s2 = ses
+    var sel: Vec<i64> = []
+    var i = 0
+    while i < s2.rows.len() {
+        if !hr_sel_has(s2.selected, s2.rows[i].index) {
+            sel.push(s2.rows[i].index)
+        }
+        i += 1
+    }
+    s2.selected = sel
+    return s2
+}
+
+// 按状态集合选择（statuses 为空 = 不变）
+fn hr_ses_select_status(ses: HrSession, statuses: Vec<String>) -> HrSession {
+    var s2 = ses
+    if statuses.len() == 0 {
+        return s2
+    }
+    var sel: Vec<i64> = []
+    var i = 0
+    while i < s2.rows.len() {
+        var hit = false
+        var j = 0
+        while j < statuses.len() {
+            if statuses[j] == s2.rows[i].status {
+                hit = true
+            }
+            j += 1
+        }
+        if hit {
+            sel.push(s2.rows[i].index)
+        }
+        i += 1
+    }
+    s2.selected = sel
+    return s2
+}
+
+// 批量排除/恢复选中行（一次重规划；排除同时移出选择集）
+fn hr_ses_exclude_selected(ses: HrSession) -> HrSession {
+    var s2 = ses
+    var ex = s2.excluded
+    var i = 0
+    while i < s2.selected.len() {
+        if !hr_sel_has(ex, s2.selected[i]) {
+            ex.push(s2.selected[i])
+        }
+        i += 1
+    }
+    s2.excluded = ex
+    s2.selected = []
+    return hr_ses_with_rows(s2)
+}
+
+fn hr_ses_restore_selected(ses: HrSession) -> HrSession {
+    var s2 = ses
+    var ex: Vec<i64> = []
+    var i = 0
+    while i < s2.excluded.len() {
+        if !hr_sel_has(s2.selected, s2.excluded[i]) {
+            ex.push(s2.excluded[i])
+        }
+        i += 1
+    }
+    s2.excluded = ex
+    s2.selected = []
+    return hr_ses_with_rows(s2)
+}

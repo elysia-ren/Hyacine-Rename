@@ -1,0 +1,493 @@
+// hr_plan —— 规划 + 校验（纯函数：entries × rules → PlanRows）
+// 管线顺序 = 规则数组顺序；冲突/非法/保留名/长度在此定级；两阶段标记在此判定。
+
+struct HrPlanRow {
+    index: i64
+    entry_path: String
+    entry_dir: String
+    from_name: String
+    to_name: String
+    override_to: String   // 手动编辑覆盖（A9）；"" = 无覆盖
+    to_dir: String
+    status: String      // ok | unchanged | collision | invalid | reserved | too_long | skipped
+    detail: String
+    two_phase: bool     // 仅大小写变更（大小写不敏感 fs）
+    moved: bool         // to_dir != entry_dir
+    included: bool
+    size: i64
+    mtime: i64
+    diff: Vec<HrSpan>
+}
+
+// R06 计数器预计算：按排序键给每个条目分配 (index, folder_index)
+fn hr_number_counters(entries: Vec<HrEntry>, body: Map) -> Vec<i64> {
+    // M1 排序键：scan（扫描序）/ name（字典序）/ size / mtime；descending 反转
+    let sort = hr_bstr(body, "sort", "scan")
+    let desc = hr_bbool(body, "descending", false)
+    let reset = hr_bbool(body, "reset_per_folder", false)
+    let start = hr_bint(body, "start", 1)
+    let step = hr_bint(body, "step", 1)
+    var order: Vec<i64> = []
+    var i = 0
+    while i < entries.len() {
+        order.push(i)
+        i += 1
+    }
+    // 简单选择排序（条目数中等可接受）
+    var a = 0
+    while a < order.len() {
+        var b = a + 1
+        var best = a
+        while b < order.len() {
+            let x = order[b]
+            let y = order[best]
+            var less = false
+            if sort == "name" {
+                less = entries[x].name < entries[y].name
+            } else if sort == "size" {
+                less = entries[x].size < entries[y].size
+            } else if sort == "mtime" {
+                less = entries[x].mtime < entries[y].mtime
+            }
+            if less {
+                best = b
+            }
+            b += 1
+        }
+        let tmp = order[a]
+        // 交换（值语义：逐元素写回）
+        var t2 = order
+        t2[a] = order[best]
+        t2[best] = tmp
+        order = t2
+        a += 1
+    }
+    // 降序 → 反转
+    if desc {
+        var rev: Vec<i64> = []
+        var q = order.len() - 1
+        while q >= 0 {
+            rev.push(order[q])
+            q -= 1
+        }
+        order = rev
+    }
+    // 计数
+    var counters: Vec<i64> = []
+    var z = 0
+    while z < entries.len() {
+        counters.push(0)
+        z += 1
+    }
+    var idx = 0
+    var k = 0
+    while k < order.len() {
+        let ei = order[k]
+        if reset && k > 0 {
+            // 目录变化 → 重置
+            if entries[ei].dir != entries[order[k - 1]].dir {
+                idx = 0
+            }
+        }
+        counters[ei] = start + idx * step
+        idx += 1
+        k += 1
+    }
+    return counters
+}
+
+// 单条规则对单个名称的应用（含 scope 分派；R06/R09/R10/R11 特判）
+fn hr_apply_rule_to_name(rule: HrRule, name: String, ctx: HrCtx, counter: i64) -> Result<String, String> {
+    var rc2 = ctx
+    rc2.index = counter
+    rc2.folder_index = counter
+    let sp = hr_split_name(name)
+    let kind = rule.kind
+    // R09 模板：输出替换 stem，ext 保留
+    if kind == "template" {
+        let tpl = hr_bstr(rule.body, "template", "")
+        if tpl.len() == 0 {
+            return Ok(name)
+        }
+        return hr_expand_tokens(tpl, name, sp.stem, sp.ext, rc2)
+    }
+    // R11 CSV / R10 move_into 在调用方（需要整表 / 目录信息）
+    if kind == "csv_map" || kind == "move_into" {
+        return Ok(name)
+    }
+    // R12 脚本：M4 为每行一次子进程调用（语义正确优先；批处理合并列 M4.5 优化）
+    if kind == "script" {
+        let cfg = hr_script_cfg(rule.body)
+        let spn = hr_split_name(name)
+        let r = hr_script_batch(cfg, [name], [rc2.dir], [spn.ext], [counter])
+        match r {
+            Ok(v) {
+                if v.len() > 0 {
+                    return Ok(v[0])
+                }
+                return Ok(name)
+            }
+            Err(e) {
+                return Err("脚本规则失败: " + e)
+            }
+        }
+    }
+    if kind == "number" {
+        let pad = hr_bint(rule.body, "pad", 1)
+        let text = hr_pad_int(counter, pad)
+        let at = hr_bstr(rule.body, "at", "suffix")
+        if at == "prefix" {
+            return Ok(text + name)
+        }
+        if at == "index" {
+            let idx = hr_bint(rule.body, "index", 0)
+            if idx >= name.len() {
+                return Ok(name + text)
+            }
+            if idx < 0 {
+                let cut = name.len() + idx
+                if cut < 0 {
+                    return Ok(text + name)
+                }
+                return Ok(name[0..cut] + text + name[cut..name.len()])
+            }
+            return Ok(name[0..idx] + text + name[idx..name.len()])
+        }
+        // suffix：插在 stem 末尾（扩展名之前）
+        let spn = hr_split_name(name)
+        if spn.ext.len() > 0 {
+            return Ok(spn.stem + text + "." + spn.ext)
+        }
+        return Ok(name + text)
+    }
+    // scope 分派：stem / ext 分别应用
+    var new_stem = sp.stem
+    var new_ext = sp.ext
+    if rule.scope_stem {
+        let r = hr_apply_body(rule, sp.stem, rc2)
+        match r {
+            Ok(v) { new_stem = v }
+            Err(e) { return Err(e) }
+        }
+    }
+    if rule.scope_ext {
+        let r2 = hr_apply_body(rule, sp.ext, rc2)
+        match r2 {
+            Ok(v) { new_ext = v }
+            Err(e) { return Err(e) }
+        }
+    }
+    if new_ext.len() > 0 {
+        return Ok(new_stem + "." + new_ext)
+    }
+    return Ok(new_stem)
+}
+
+// 构建：条目 × 规则 → 校验后的计划行
+fn hr_build_plan(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: String) -> Vec<HrPlanRow> {
+    var none: Vec<i64> = []
+    return hr_build_plan_x(entries, rules, fs, sep, none)
+}
+
+// 带排除集的扩展版（会话层的包含/排除；排除行置 skipped 且不参与冲突与日志）
+fn hr_build_plan_x(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: String, excluded: Vec<i64>) -> Vec<HrPlanRow> {
+    var no_ov: Map = Map.new()
+    return hr_build_plan_ov(entries, rules, fs, sep, excluded, no_ov)
+}
+
+// 完整版：排除集 + 手动编辑覆盖（A9；键 = entry_path，值 = 目标名）
+fn hr_build_plan_ov(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: String, excluded: Vec<i64>, overrides: Map) -> Vec<HrPlanRow> {
+    // 预计算 R06 计数器（每条 number 规则一组）
+    var num_counters: Vec<Vec<i64>> = []
+    var ri = 0
+    while ri < rules.len() {
+        if rules[ri].kind == "number" {
+            num_counters.push(hr_number_counters(entries, rules[ri].body))
+        } else {
+            num_counters.push([])
+        }
+        ri += 1
+    }
+    // 预加载 CSV 映射（每条 csv 规则一份；加载失败置 nil 表）
+    var csv_tables: Vec<HrCsvMap> = []
+    var csv_ok: Vec<bool> = []
+    ri = 0
+    while ri < rules.len() {
+        if rules[ri].kind == "csv_map" {
+            let path = hr_bstr(rules[ri].body, "path", "")
+            let r = hr_load_csv_map(path)
+            var tbl = HrCsvMap { keys: [], values: [] }
+            var ok = false
+            match r {
+                Ok(m) {
+                    tbl = m
+                    ok = true
+                }
+                Err(e) { ok = false }
+            }
+            csv_tables.push(tbl)
+            csv_ok.push(ok)
+        } else {
+            csv_tables.push(HrCsvMap { keys: [], values: [] })
+            csv_ok.push(false)
+        }
+        ri += 1
+    }
+
+    var rows: Vec<HrPlanRow> = []
+    var i = 0
+    while i < entries.len() {
+        let e = entries[i]
+        var name = e.name
+        var to_dir = e.dir
+        var row_err = ""
+        var row_err_rule = ""
+        ri = 0
+        while ri < rules.len() {
+            let rule = rules[ri]
+            if !rule.enabled {
+                ri += 1
+                continue
+            }
+            var ctx = HrCtx { index: 0, folder_index: 0, dir: e.dir, sep: sep, fs: fs }
+            var counter = i + 1
+            if num_counters[ri].len() > i {
+                counter = num_counters[ri][i]
+            }
+            ctx.index = counter
+            ctx.folder_index = counter
+            let r = hr_apply_rule_to_name(rule, name, ctx, counter)
+            var nn = ""
+            match r {
+                Ok(v) { nn = v }
+                Err(e2) {
+                    row_err = e2
+                    row_err_rule = rule.kind
+                    ri = rules.len()
+                    continue
+                }
+            }
+            // R10 移动到子目录
+            if rule.kind == "move_into" {
+                let tpl = hr_bstr(rule.body, "template", "")
+                var sub = ""
+                var sp = hr_split_name(name)
+                let v = hr_expand_tokens(tpl, name, sp.stem, sp.ext, ctx)
+                match v {
+                    Ok(x) { sub = x }
+                    Err(e3) {
+                        row_err = e3
+                        row_err_rule = "move_into"
+                        ri = rules.len()
+                        continue
+                    }
+                }
+                // 安全：拒绝绝对路径与 .. 逃逸
+                if sub[0..1] == "/" || sub[0..1] == "\\" {
+                    row_err = "move_into 模板不允许绝对路径"
+                    row_err_rule = "move_into"
+                    ri = rules.len()
+                    continue
+                }
+                if sub.contains("..") {
+                    row_err = "move_into 模板不允许 .."
+                    row_err_rule = "move_into"
+                    ri = rules.len()
+                    continue
+                }
+                to_dir = hr_join_path(e.dir, sub, sep)
+            }
+            // R11 CSV
+            if rule.kind == "csv_map" {
+                if !csv_ok[ri] {
+                    row_err = "CSV 文件无法读取"
+                    row_err_rule = "csv_map"
+                    ri = rules.len()
+                    continue
+                }
+                let full = hr_bbool(rule.body, "match_full_name", false)
+                let key = hr_bstr(rule.body, "_key", "")
+                var look = name
+                if full {
+                    look = hr_join_path(e.dir, name, sep)
+                }
+                // 查表
+                var found = ""
+                var t = 0
+                while t < csv_tables[ri].keys.len() {
+                    let k2 = csv_tables[ri].keys[t]
+                    var hit = k2 == look
+                    if fs.case_insensitive && !full {
+                        hit = hr_eq_ci(k2, look)
+                    }
+                    if hit {
+                        found = csv_tables[ri].values[t]
+                        t = csv_tables[ri].keys.len()
+                    } else {
+                        t += 1
+                    }
+                }
+                if found.len() > 0 {
+                    nn = found
+                } else {
+                    // 缺行 → 保持原名
+                    nn = name
+                }
+            }
+            // 保护名单后校验
+            if rule.protect.len() > 0 {
+                if !hr_protect_ok(rule.protect, name, nn) {
+                    row_err = "保护名单被破坏"
+                    row_err_rule = rule.kind
+                    ri = rules.len()
+                    continue
+                }
+            }
+            name = nn
+            ri += 1
+        }
+        // 手动编辑覆盖：整名替换（随后走同一套校验/冲突/日志）
+        var override_to = ""
+        let ov = overrides.get(e.path)
+        match ov {
+            Some(v) {
+                let vv = f"{v}"
+                if vv.len() > 0 && vv != name {
+                    name = vv
+                    override_to = vv
+                }
+            }
+            None { }
+        }
+        var status = "ok"
+        var detail = ""
+        var two_phase = false
+        var moved = to_dir != e.dir
+        if row_err.len() > 0 {
+            status = "invalid"
+            detail = row_err
+        } else if name == e.name && !moved {
+            status = "unchanged"
+        } else {
+            // 文件系统校验
+            let sp2 = hr_split_name(name)
+            let chk = hr_fs_check_name(fs, to_dir, name, sp2.stem)
+            if chk.bad_cp >= 0 {
+                status = "invalid"
+                detail = "非法字符: " + hr_cp_display(chk.bad_cp)
+            } else if chk.reserved.len() > 0 {
+                status = "reserved"
+                detail = "系统保留名: " + chk.reserved
+            } else if chk.name_len > fs.name_max {
+                status = "too_long"
+                detail = f"名称过长: {chk.name_len} > {fs.name_max}"
+            } else if fs.path_max > 0 && chk.path_len > fs.path_max {
+                status = "too_long"
+                detail = f"路径过长: {chk.path_len} > {fs.path_max}"
+            } else if fs.case_insensitive && hr_eq_ci(name, e.name) && name != e.name {
+                two_phase = true
+            }
+        }
+        let diff = hr_diff(e.name, name)
+        rows.push(HrPlanRow {
+            index: i, entry_path: e.path, entry_dir: e.dir, from_name: e.name, to_name: name,
+            override_to: override_to, to_dir: to_dir, status: status, detail: detail, two_phase: two_phase, moved: moved,
+            included: true, size: e.size, mtime: e.mtime, diff: diff,
+        })
+        i += 1
+    }
+    // 冲突检测：included 且非 unchanged/invalid 的行，按 (dir, 折叠名) 分组
+    var keys: Vec<String> = []
+    var key_rows: Vec<Vec<i64>> = []
+    var i2 = 0
+    while i2 < rows.len() {
+        let row = rows[i2]
+        var is_excluded = false
+        var ei = 0
+        while ei < excluded.len() {
+            if excluded[ei] == row.index {
+                is_excluded = true
+            }
+            ei += 1
+        }
+        if row.included && !is_excluded && row.status == "ok" {
+            var k = row.to_dir
+            if k.len() > 0 {
+                k = k + "|"
+            }
+            if fs.case_insensitive {
+                k = k + hr_lower(row.to_name)
+            } else {
+                k = k + row.to_name
+            }
+            // 查已有组
+            var g = -1
+            var j = 0
+            while j < keys.len() {
+                if keys[j] == k {
+                    g = j
+                }
+                j += 1
+            }
+            if g < 0 {
+                keys.push(k)
+                var first: Vec<i64> = []
+                first.push(i2)
+                key_rows.push(first)
+            } else {
+                var grp = key_rows[g]
+                grp.push(i2)
+                key_rows[g] = grp
+            }
+        }
+        i2 += 1
+    }
+    // 排除行置 skipped（保留原计划信息于 detail）
+    var xi = 0
+    while xi < rows.len() {
+        var x_hit = false
+        var xj = 0
+        while xj < excluded.len() {
+            if excluded[xj] == rows[xi].index {
+                x_hit = true
+            }
+            xj += 1
+        }
+        if x_hit {
+            let r0 = rows[xi]
+            rows[xi] = HrPlanRow {
+                index: r0.index, entry_path: r0.entry_path, entry_dir: r0.entry_dir,
+                from_name: r0.from_name, to_name: r0.to_name, override_to: r0.override_to, to_dir: r0.to_dir,
+                status: "skipped", detail: "已排除", two_phase: r0.two_phase,
+                moved: r0.moved, included: false, size: r0.size, mtime: r0.mtime,
+                diff: r0.diff,
+            }
+        }
+        xi += 1
+    }
+    var g2 = 0
+    while g2 < key_rows.len() {
+        if key_rows[g2].len() > 1 {
+            var j2 = 0
+            while j2 < key_rows[g2].len() {
+                let ri2 = key_rows[g2][j2]
+                let row2 = rows[ri2]
+                rows[ri2] = HrPlanRow {
+                    index: row2.index, entry_path: row2.entry_path, entry_dir: row2.entry_dir,
+                    from_name: row2.from_name, to_name: row2.to_name, override_to: row2.override_to, to_dir: row2.to_dir,
+                    status: "collision", detail: "命名冲突", two_phase: row2.two_phase,
+                    moved: row2.moved, included: row2.included, size: row2.size, mtime: row2.mtime,
+                    diff: row2.diff,
+                }
+                j2 += 1
+            }
+        }
+        g2 += 1
+    }
+    return rows
+}
+
+fn hr_cp_display(cp: i64) -> String {
+    // 显示码点号（字符本身可能不可打印）
+    return f"U+{cp}"
+}

@@ -1,0 +1,52 @@
+// hr_override —— A9 手动编辑：目标名覆盖层（进校验/冲突/日志/撤销）
+// 键 = entry_path；设置/清除后整体重规划，覆盖名走与规则结果完全相同的校验管线。
+
+// 由行号解析 entry_path（会话层用）
+fn hr_ov_path_of(ses: HrSession, index: i64) -> String {
+    var i = 0
+    while i < ses.rows.len() {
+        if ses.rows[i].index == index {
+            return ses.rows[i].entry_path
+        }
+        i += 1
+    }
+    return ""
+}
+
+// 设置手动目标名（name 为空 = 清除覆盖）
+fn hr_ov_set(ses: HrSession, index: i64, name: String) -> HrSession {
+    var s2 = ses
+    let path = hr_ov_path_of(s2, index)
+    if path.len() == 0 {
+        return s2
+    }
+    var ov = s2.overrides
+    ov.remove(path)
+    if name.len() > 0 {
+        ov.set(path, name)
+        // 排除集同步清除（手动编辑隐含参与）
+        var ex: Vec<i64> = []
+        var i = 0
+        while i < s2.excluded.len() {
+            if s2.excluded[i] != index {
+                ex.push(s2.excluded[i])
+            }
+            i += 1
+        }
+        s2.excluded = ex
+    }
+    s2.overrides = ov
+    return hr_ses_with_rows(s2)
+}
+
+// 清除指定行的覆盖（回到规则结果）
+fn hr_ov_clear(ses: HrSession, index: i64) -> HrSession {
+    return hr_ov_set(ses, index, "")
+}
+
+// 清除全部覆盖
+fn hr_ov_clear_all(ses: HrSession) -> HrSession {
+    var s2 = ses
+    s2.overrides = Map.new()
+    return hr_ses_with_rows(s2)
+}

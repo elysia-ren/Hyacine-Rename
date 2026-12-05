@@ -1,0 +1,11 @@
+module hr_text;
+import hr_text
+
+fn main() {
+    let sidecar = "ai-sidecar/target/release/hyacine-ai.exe"
+    var args: Vec<String> = []
+    let req = "{\"id\":3,\"op\":\"generate\":\"target\":"rules",\"nl\":"test",\"context\":{\"sample\":[],\"exts\":[]}}"
+    let r = proc_run(sidecar, args, req)
+    print(f"exit={r.get("exit").unwrap_or("")}")
+    print(f"{r.get("stdout").unwrap_or("")}")
+}

@@ -1,0 +1,306 @@
+// runner.aine —— M1 差分语料跑器
+// 读取 corpus.jsonl（每行一个用例），构建沙箱 → 扫描 → 规划 → 断言；
+// 带 "after" 的用例执行 apply→核对→undo→核对 的往返闭环。
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_profile;
+module hr_ruleops;
+module hr_view;
+module hr_selection;
+module hr_override;
+module hr_session;
+module hr_script;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_rules;
+module hr_csvmap;
+module hr_tokens;
+module hr_textcase;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_cli;
+
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_profile
+import hr_ruleops
+import hr_view
+import hr_selection
+import hr_override
+import hr_session
+import hr_script
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_rules
+import hr_csvmap
+import hr_tokens
+import hr_textcase
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_cli
+
+fn mk_entry(path: String) -> HrEntry {
+    let d = hr_dir_of(path, "\\")
+    let nm = hr_base_of(path, "\\")
+    return hr_make_entry(d, nm, "\\")
+}
+
+// 断言期望：[{from,to,status}...] 与计划行集合匹配（按 from 键）；exp: Vec<Map> = SD-19 裸容器注解契约
+fn check_expect(rows: Vec<HrPlanRow>, exp: Vec<Map>) -> String {
+    // 数量
+    if rows.len() != exp.len() {
+        return f"行数不符: 计划 {rows.len()} vs 期望 {exp.len()}"
+    }
+    var i = 0
+    while i < exp.len() {
+        let e = exp[i]
+        let ef = f"{e.get("from").unwrap_or("")}"
+        let et = f"{e.get("to").unwrap_or("")}"
+        let es = f"{e.get("status").unwrap_or("ok")}"
+        // 在 rows 里找 from
+        var found = false
+        var j = 0
+        while j < rows.len() {
+            if rows[j].from_name == ef {
+                found = true
+                if rows[j].to_name != et {
+                    return f"{ef}: to '{rows[j].to_name}' vs '{et}' / st={rows[j].status} detail={rows[j].detail}"
+                }
+                if rows[j].status != es {
+                    return f"{ef}: status '{rows[j].status}' vs '{es}' detail={rows[j].detail}"
+                }
+                j = rows.len()
+            } else {
+                j += 1
+            }
+        }
+        if !found {
+            return f"缺少行 {ef}"
+        }
+        i += 1
+    }
+    return ""
+}
+
+// 列目录（递归收集全部文件相对名，排序返回）
+fn list_all(dir: String, prefix: String, out: Vec<String>) -> Vec<String> {
+    var acc = out
+    let names = file_list(dir)
+    var i = 0
+    while i < names.len() {
+        let p = prefix + names[i]
+        let full = dir + "\\" + names[i]
+        if is_dir(full) {
+            acc = list_all(full, p + "\\", acc)
+        } else {
+            acc.push(p)
+        }
+        i += 1
+    }
+    return acc
+}
+
+fn sorted_names(v: Vec<String>) -> Vec<String> {
+    var a = v
+    var i = 0
+    while i < a.len() {
+        var b = i + 1
+        var best = i
+        while b < a.len() {
+            if a[b] < a[best] {
+                best = b
+            }
+            b += 1
+        }
+        let tmp = a[i]
+        a[i] = a[best]
+        a[best] = tmp
+        i += 1
+    }
+    return a
+}
+
+fn names_eq(a: Vec<String>, b: Vec<String>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn run_case(line: String, idx: i64) -> String {
+    // M4 临时诊断：c50 %n token
+    let obj = json_decode(line)
+    let name = "c" + f"{idx}"
+    let profile = f"{obj.get("profile").unwrap_or("NTFS")}"
+    let files_v = obj.get("files").unwrap_or([])
+    let rules_v = obj.get("rules").unwrap_or([])
+    let exp = obj.get("expect").unwrap_or([])
+    let after_v = obj.get("after").unwrap_or([])
+    let want_after = after_v.len() > 0
+    let sandbox = "_corpus\\r" + f"{now_ms()}" + "_c" + f"{idx}"
+    // 建沙箱文件
+    dir_create(sandbox)
+    var i = 0
+    while i < files_v.len() {
+        let rel = f"{files_v[i]}"
+        let full = sandbox + "\\" + rel
+        // 建父目录
+        let d = hr_dir_of(full, "\\")
+        if d.len() > 0 && !is_dir(d) {
+            dir_create(d)
+        }
+        write_file(full, "x")
+        i += 1
+    }
+    // 扫描根 = sandbox 本身（含隐藏、含子目录文件）
+    var opt = HrScanOptions { recursive: true, max_depth: -1, include_files: true, include_dirs: false, include_hidden: true }
+    let entries = hr_scan_roots([sandbox], opt, "\\")
+    let fs = hr_fs_preset(profile)
+    let rules = hr_rules_from_val(rules_v)
+    let rows = hr_build_plan(entries, rules, fs, "\\")
+    var fail = check_expect(rows, exp)
+    if fail.len() > 0 {
+        return f"FAIL {name}: {fail}"
+    }
+    // 往返：执行 → 核对 after → undo → 核对还原
+    if want_after {
+        let jrows = hr_journal_rows_from_plan(rows)
+        let jp = sandbox + "\\_j.jsonl"
+        let j = hr_journal_make("t", now(), jp, jrows)
+        hr_journal_save(j)
+        let st = hr_exec_apply(j)
+        var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+        match st {
+            Ok(s) { stats = s }
+            Err(e) {
+                return f"FAIL {name}: 执行错误 {e}"
+            }
+        }
+        if stats.failed > 0 {
+            return f"FAIL {name}: 执行失败 {stats.failed} 项/{stats.log}"
+        }
+        var want: Vec<String> = []
+        var k = 0
+        while k < after_v.len() {
+            want.push(f"{after_v[k]}")
+            k += 1
+        }
+        let got = sorted_names(list_all(sandbox, "", []))
+        // 排除日志文件
+        var got2: Vec<String> = []
+        var g = 0
+        while g < got.len() {
+            if got[g] != "_j.jsonl" {
+                got2.push(got[g])
+            }
+            g += 1
+        }
+        if !names_eq(got2, want) {
+            var dbg = ""
+            var d = 0
+            while d < got2.len() {
+                dbg = dbg + "[" + got2[d] + "]"
+                d += 1
+            }
+            var dbg2 = ""
+            d = 0
+            while d < want.len() {
+                dbg2 = dbg2 + "[" + want[d] + "]"
+                d += 1
+            }
+            return "FAIL " + name + ": after 不符 got=" + dbg + " want=" + dbg2
+        }
+        let j2 = hr_journal_load(jp)
+        var jj = hr_journal_make("t", 0, jp, [])
+        match j2 {
+            Ok(x) { jj = x }
+            Err(e) {
+                return f"FAIL {name}: 日志回读失败 {e}"
+            }
+        }
+        let st2 = hr_exec_undo(jj)
+        var u = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+        match st2 {
+            Ok(s) { u = s }
+            Err(e) {
+                return f"FAIL {name}: 撤销错误 {e}"
+            }
+        }
+        if u.failed > 0 {
+            return f"FAIL {name}: 撤销失败 {u.failed}"
+        }
+        let back = sorted_names(list_all(sandbox, "", []))
+        var back2: Vec<String> = []
+        var b = 0
+        while b < back.len() {
+            if back[b] != "_j.jsonl" {
+                back2.push(back[b])
+            }
+            b += 1
+        }
+        // 还原后应等于原文件清单
+        var orig: Vec<String> = []
+        var oi = 0
+        while oi < files_v.len() {
+            orig.push(f"{files_v[oi]}")
+            oi += 1
+        }
+        let orig_s = sorted_names(orig)
+        if !names_eq(back2, orig_s) {
+            return f"FAIL {name}: 撤销后未还原"
+        }
+    }
+    return f"PASS {name}"
+}
+
+fn main() {
+    let content = read_file("corpus.jsonl")
+    if content.len() >= 18 && content[0..18] == "[read_file error:" {
+        print("corpus.jsonl 无法读取")
+        return
+    }
+    var pass = 0
+    var fail = 0
+    var idx = 0
+    var line_start = 0
+    var i = 0
+    while i <= content.len() {
+        let at_end = i == content.len()
+        if at_end || content[i..i + 1] == "\n" {
+            var line = content[line_start..i]
+            if line.len() > 0 && line[line.len() - 1..line.len()] == "\r" {
+                line = line[0..line.len() - 1]
+            }
+            if line.len() > 0 {
+                let r = run_case(line, idx)
+                print(r)
+                if r[0..4] == "PASS" {
+                    pass += 1
+                } else {
+                    fail += 1
+                }
+                idx += 1
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    print(f"—— 语料结果: {pass} 通过, {fail} 失败 (共 {idx})")
+}

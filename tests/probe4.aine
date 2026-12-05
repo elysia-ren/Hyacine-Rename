@@ -1,0 +1,256 @@
+// probe4 —— hr_session 会话层 headless 测试（M2 DoD 第 1 部分）
+module hr_regexhelper;
+module hr_id3;
+module hr_exif;
+module hr_profile;
+module hr_ruleops;
+module hr_view;
+module hr_selection;
+module hr_override;
+module hr_script;
+module hr_text;
+module hr_regexlite;
+module hr_fsprofile;
+module hr_diff;
+module hr_scan;
+module hr_textcase;
+module hr_tokens;
+module hr_csvmap;
+module hr_rules;
+module hr_plan;
+module hr_journal;
+module hr_exec;
+module hr_session;
+module hr_cli;
+import hr_regexhelper
+import hr_id3
+import hr_exif
+import hr_profile
+import hr_ruleops
+import hr_view
+import hr_selection
+import hr_override
+import hr_script
+import hr_text
+import hr_regexlite
+import hr_fsprofile
+import hr_diff
+import hr_scan
+import hr_textcase
+import hr_tokens
+import hr_csvmap
+import hr_rules
+import hr_plan
+import hr_journal
+import hr_exec
+import hr_session
+import hr_cli
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+fn mk_rules() -> Vec<HrRule> {
+    var rules: Vec<HrRule> = []
+    var body = Map.new()
+    body.set("find", "IMG_")
+    body.set("with", "p_")
+    body.set("all", true)
+    rules.push(HrRule { id: "r1", kind: "replace", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: body })
+    return rules
+}
+
+fn uniq_dir(tag: String) -> String {
+    // 每次调用唯一目录：避免测试间/多次运行间的文件残留互相污染
+    dir_create("_ses_runs")
+    return "_ses_runs\\" + tag + "_" + f"{now_ms()}"
+}
+
+fn fresh_session_at(root: String, journal: String) -> HrSession {
+    dir_create(root)
+    write_file(root + "\\IMG_1.jpg", "a")
+    write_file(root + "\\IMG_2.jpg", "b")
+    write_file(root + "\\keep.txt", "c")
+    var ses = hr_session_new("NTFS", "\\", journal)
+    ses = hr_ses_load(ses, [root])
+    ses = hr_ses_set_rules(ses, mk_rules())
+    return ses
+}
+
+fn fresh_session() -> HrSession {
+    let root = uniq_dir("a")
+    return fresh_session_at(root, "_ses_runs\\j_" + f"{now_ms()}" + ".jsonl")
+}
+
+@test
+fn s01_load_counts() -> Result<i32, String> {
+    let ses = fresh_session()
+    let c = hr_ses_counts(ses.rows)
+        if !(c.total == 3 && c.ok == 2 && c.unchanged == 1) {
+        return Err(f"加载: total={c.total} entries={ses.entries.len()} roots0={ses.roots[0]} rules={ses.rules.len()}")
+    }
+    return Ok(0)
+}
+
+@test
+fn s02_set_included_skip() -> Result<i32, String> {
+    var ses = fresh_session()
+    // 找到 IMG_1.jpg 的行并排除
+    var i1 = -1
+    var i = 0
+    while i < ses.rows.len() {
+        if ses.rows[i].from_name == "IMG_1.jpg" {
+            i1 = ses.rows[i].index
+        }
+        i += 1
+    }
+    ses = hr_ses_set_included(ses, i1, false)
+    let c = hr_ses_counts(ses.rows)
+    return expect(c.skipped == 1 && c.ok == 1, "排除行置 skipped")
+}
+
+@test
+fn s03_exclude_breaks_collision() -> Result<i32, String> {
+    // 两个文件都改成同名 → 冲突；排除其一行 → 另一行恢复 ok
+    let root = uniq_dir("b")
+    dir_create(root)
+    write_file(root + "\\aa.txt", "1")
+    write_file(root + "\\ab.txt", "2")
+    var ses = hr_session_new("NTFS", "\\", "_ses_runs\\j_" + f"{now_ms()}" + ".jsonl")
+    ses = hr_ses_load(ses, [root])
+    var rules: Vec<HrRule> = []
+    var body = Map.new()
+    body.set("what", "range")
+    body.set("from", 1)
+    body.set("to", 2)
+    rules.push(HrRule { id: "r", kind: "remove", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: body })
+    ses = hr_ses_set_rules(ses, rules)
+    let c1 = hr_ses_counts(ses.rows)
+    if c1.problems != 2 {
+        return Err(f"预期 2 冲突，得到 {c1.problems}")
+    }
+    // 排除第一行（aa.txt → 移除后变 .txt）
+    var i_first = -1
+    var i = 0
+    while i < ses.rows.len() {
+        if ses.rows[i].from_name == "aa.txt" {
+            i_first = ses.rows[i].index
+        }
+        i += 1
+    }
+    ses = hr_ses_set_included(ses, i_first, false)
+    let c2 = hr_ses_counts(ses.rows)
+    return expect(c2.ok == 1 && c2.problems == 0 && c2.skipped == 1, "排除一方后冲突解除")
+}
+
+@test
+fn s04_include_none_all_invert() -> Result<i32, String> {
+    var ses = fresh_session()
+    ses = hr_ses_include_none(ses)
+    let c1 = hr_ses_counts(ses.rows)
+    if c1.skipped != 3 {
+        return Err("none 应全部 skipped")
+    }
+    ses = hr_ses_invert(ses)
+    let c2 = hr_ses_counts(ses.rows)
+    if c2.skipped != 0 {
+        return Err("invert 后应全部恢复")
+    }
+    ses = hr_ses_only_ok(ses)
+    let c3 = hr_ses_counts(ses.rows)
+    return expect(c3.skipped == 1 && c3.ok == 2, "only_ok 排除未更改行")
+}
+
+@test
+fn s05_apply_undo_roundtrip() -> Result<i32, String> {
+    let root = uniq_dir("r")
+    var ses = fresh_session_at(root, "_ses_runs\\j_" + f"{now_ms()}" + ".jsonl")
+    ses = hr_ses_apply(ses)
+    if !ses.last_ok || ses.last_renamed != 2 {
+        return Err(f"应用失败 renamed={ses.last_renamed} failed={ses.last_failed}")
+    }
+    // 磁盘现状：p_1.jpg / p_2.jpg
+    if !file_exists(root + "\\p_1.jpg") || file_exists(root + "\\IMG_1.jpg") {
+        return Err("应用后文件名不符")
+    }
+    ses = hr_ses_undo_last(ses)
+    if !ses.last_ok || ses.last_renamed != 2 {
+        return Err("撤销失败")
+    }
+    return expect(file_exists(root + "\\IMG_1.jpg") && !file_exists(root + "\\p_1.jpg"), "撤销还原磁盘")
+}
+
+@test
+fn s06_apply_honors_exclusion() -> Result<i32, String> {
+    let root = uniq_dir("x")
+    var ses = fresh_session_at(root, "_ses_runs\\j_" + f"{now_ms()}" + ".jsonl")
+    var i_keep = -1
+    var i = 0
+    while i < ses.rows.len() {
+        if ses.rows[i].from_name == "IMG_2.jpg" {
+            i_keep = ses.rows[i].index
+        }
+        i += 1
+    }
+    ses = hr_ses_set_included(ses, i_keep, false)
+    ses = hr_ses_apply(ses)
+    return expect(file_exists(root + "\\IMG_2.jpg") && file_exists(root + "\\p_1.jpg"), "应用遵守排除集")
+}
+
+@test
+fn s07_replan_after_apply() -> Result<i32, String> {
+    var ses = fresh_session()
+    ses = hr_ses_apply(ses)
+    ses = hr_ses_replan(ses)
+    let c = hr_ses_counts(ses.rows)
+    // 规则还在：p_1.jpg 不再含 IMG_ → 全部 unchanged（日志在扫描根之外，不参与）
+    return expect(c.total == 3 && c.unchanged == 3 && c.ok == 0, "重扫后规则对新名不再命中")
+}
+
+@test
+fn s08_multi_rule_pipeline() -> Result<i32, String> {
+    let root = uniq_dir("e")
+    dir_create(root)
+    write_file(root + "\\r.txt", "x")
+    var ses = hr_session_new("NTFS", "\\", "_ses_runs\\j_" + f"{now_ms()}" + ".jsonl")
+    ses = hr_ses_load(ses, [root])
+    var rules: Vec<HrRule> = []
+    var b1 = Map.new()
+    b1.set("text", "v")
+    b1.set("at", "prefix")
+    rules.push(HrRule { id: "a", kind: "insert", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: b1 })
+    var b2 = Map.new()
+    b2.set("pad", 2)
+    b2.set("at", "suffix")
+    rules.push(HrRule { id: "b", kind: "number", enabled: true, scope_stem: true, scope_ext: false, protect: [], body: b2 })
+    ses = hr_ses_set_rules(ses, rules)
+    let c = hr_ses_counts(ses.rows)
+    var to = ""
+    var i = 0
+    while i < ses.rows.len() {
+        to = ses.rows[i].to_name
+        i += 1
+    }
+        if !(c.ok == 1 && to == "vr01.txt") {
+        return Err(f"流水线: ok={c.ok} to={to}")
+    }
+    return Ok(0)
+}
+
+@test
+fn s09_load_error_state() -> Result<i32, String> {
+    var ses = hr_session_new("NTFS", "\\", "_ses\\j.jsonl")
+    ses = hr_ses_load(ses, ["_no_such_dir_xyz"])
+    let c = hr_ses_counts(ses.rows)
+    return expect(c.total == 0 && ses.last_ok, "空目录安全加载")
+}
+
+@test
+fn s10_undo_without_journal() -> Result<i32, String> {
+    var ses = hr_session_new("NTFS", "\\", "_ses\\no_journal.jsonl")
+    ses = hr_ses_undo_last(ses)
+    return expect(!ses.last_ok && ses.last_failed == -1, "无日志撤销 → 失败态而非崩溃")
+}

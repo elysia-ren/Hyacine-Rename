@@ -1,0 +1,213 @@
+// hr_id3 —— MP3 ID3 提供器（M4 基础集）
+// ID3v1：文件末尾 128 字节 "TAG"（title/artist/album/year）；
+// ID3v2.3/2.4：帧 TIT2/TPE1/TALB/TRCK/TDRC/TYER（文本帧；enc 0 latin1 / 3 utf8 直读，
+//   enc 1/2 UTF-16 不展开返回空）。v2 优先于 v1。
+// 键名（token %id3:KEY%）：title / artist / album / year / track
+
+fn hr_id3_trim(s: String) -> String {
+    // 去除 NUL 与空格填充
+    var out = s
+    while out.len() > 0 && out[out.len() - 1..out.len()] == "\0" {
+        out = out[0..out.len() - 1]
+    }
+    while out.len() > 0 && out[out.len() - 1..out.len()] == " " {
+        out = out[0..out.len() - 1]
+    }
+    while out.len() > 0 && out[0..1] == "\0" {
+        out = out[1..out.len()]
+    }
+    while out.len() > 0 && out[0..1] == " " {
+        out = out[1..out.len()]
+    }
+    return out
+}
+
+// ID3v1：文件末尾 128 字节
+fn hr_id3_v1_field(path: String, off: i64, len: i64) -> Option<String> {
+    let size = file_size(path)
+    if size < 128 {
+        return None
+    }
+    let all = read_bytes(path)
+    let start = all.len() - 128
+    // "TAG" 魔数：T=84 A=65 G=71
+    if !(all[start] == 84 && all[start + 1] == 65 && all[start + 2] == 71) {
+        return None
+    }
+    return Some(hr_id3_trim(hr_b_ascii(all, start + off, len)))
+}
+
+// synchsafe 整数（每字节仅低 7 位）
+fn hr_id3_synchsafe(b: Vec<i64>, off: i64) -> i64 {
+    return (b[off] % 128) * 2097152 + (b[off + 1] % 128) * 16384 + (b[off + 2] % 128) * 128 + (b[off + 3] % 128)
+}
+
+// ID3v2 帧文本解码（enc 0 = latin1 逐字节；3 = utf8 逐字节直读）
+fn hr_id3_text_payload(b: Vec<i64>, off: i64, len: i64) -> String {
+    if len <= 1 || off + len > b.len() {
+        return ""
+    }
+    let enc = b[off]
+    if enc == 0 || enc == 3 {
+        return hr_b_ascii(b, off + 1, len - 1)
+    }
+    // UTF-16 不展开（M4 基础集）
+    return ""
+}
+
+// ID3v2 顶层查找
+fn hr_id3_v2_find(b: Vec<i64>, frame_id: String) -> Option<String> {
+    if b.len() < 10 {
+        return None
+    }
+    if !(b[0] == 73 && b[1] == 68 && b[2] == 51) {
+        // "ID3"
+        return None
+    }
+    let total = hr_id3_synchsafe(b, 6)
+    var pos = 10
+    let end = 10 + total
+    var guard = 0
+    while pos + 10 <= end && guard < 10000 {
+        guard += 1
+        // 帧 ID 4 字节
+        if b[pos] == 0 {
+            break
+        }
+        let fid = hr_b_ascii(b, pos, 4)
+        var fsize = 0
+        if b[3] == 4 {
+            // v2.4 synchsafe
+            fsize = hr_id3_synchsafe(b, pos + 4)
+        } else {
+            // v2.3 普通 u32 大端
+            fsize = b[pos + 4] * 16777216 + b[pos + 5] * 65536 + b[pos + 6] * 256 + b[pos + 7]
+        }
+        if fsize <= 0 || pos + 10 + fsize > b.len() {
+            break
+        }
+        var want = false
+        if fid == frame_id {
+            want = true
+        }
+        // 兼容 v2.2 短名 → v2.3 长名的映射由调用方完成；此处直接匹配
+        if want {
+            let txt = hr_id3_text_payload(b, pos + 10, fsize)
+            let t = hr_id3_trim(txt)
+            if t.len() > 0 {
+                return Some(t)
+            }
+            return None
+        }
+        pos = pos + 10 + fsize
+    }
+    return None
+}
+
+// v2.3 长帧 ID → 语义键映射
+fn hr_id3_v2_key(key: String) -> String {
+    if key == "title" {
+        return "TIT2"
+    }
+    if key == "artist" {
+        return "TPE1"
+    }
+    if key == "album" {
+        return "TALB"
+    }
+    if key == "track" {
+        return "TRCK"
+    }
+    if key == "year" {
+        return "TDRC"
+    }
+    return ""
+}
+
+// ID3v1 语义键 → 字段偏移/长度
+fn hr_id3_v1_key(key: String) -> i64 {
+    if key == "title" {
+        return 3
+    }
+    if key == "artist" {
+        return 33
+    }
+    if key == "album" {
+        return 63
+    }
+    if key == "year" {
+        return 93
+    }
+    if key == "track" {
+        // v1.1: NUL 分隔字节(125)之后的 track 字节
+        return 126
+    }
+    return -1
+}
+
+// 提供器入口：%id3:KEY% —— None = 缺值
+fn hr_id3_get(path: String, key: String) -> Option<String> {
+    let b = read_bytes(path)
+    if b.len() < 10 {
+        return None
+    }
+    // v2 优先
+    if b[0] == 73 && b[1] == 68 && b[2] == 51 {
+        let fid = hr_id3_v2_key(key)
+        if fid.len() > 0 {
+            let r = hr_id3_v2_find(b, fid)
+            var hit = false
+            var val = ""
+            match r {
+                Some(v) {
+                    hit = true
+                    val = v
+                }
+                None { hit = false }
+            }
+            if hit {
+                return Some(val)
+            }
+            // v2 存在但没有该帧 → 回落 v1
+            return hr_id3_v1_field(path, hr_id3_v1_key(key), hr_v1_len(key))
+        }
+        if key == "track" {
+            // TRCK 缺 → v1.1 track（tag 内偏移 126）
+            return hr_id3_v1_field(path, 126, 1)
+        }
+        return None
+    }
+    // v1
+    if key == "track" {
+        // v1.1: track 为二进制字节（0..255），转十进制文本
+        let size = file_size(path)
+        if size < 128 {
+            return None
+        }
+        let all = read_bytes(path)
+        let start = all.len() - 128
+        if !(all[start] == 84 && all[start + 1] == 65 && all[start + 2] == 71) {
+            return None
+        }
+        let tr = all[start + 126]
+        if tr <= 0 {
+            return None
+        }
+        return Some(f"{tr}")
+    }
+    let off = hr_id3_v1_key(key)
+    if off < 0 {
+        return None
+    }
+    return hr_id3_v1_field(path, off, 30)
+}
+
+fn hr_v1_len(key: String) -> i64 {
+    if key == "year" {
+        return 4
+    }
+    if key == "track" {
+        return 1
+    }
+    return 30
+}

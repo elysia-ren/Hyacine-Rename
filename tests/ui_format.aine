@@ -1,0 +1,56 @@
+// ui_format —— 界面显示格式化（会话状态 → 列表行/摘要行文本）
+// 单一职责：只做格式化，不持有状态、不触引擎。
+
+// 单行计划行 → 预览列表行文本
+fn hr_ui_row_line(status: String, from_name: String, to_name: String, detail: String) -> String {
+    if status == "unchanged" {
+        return "  =  " + from_name
+    }
+    if status == "ok" {
+        return "  ✓  " + from_name + "  →  " + to_name
+    }
+    if detail.len() > 0 {
+        return "  ✗  " + from_name + "  [" + status + " " + detail + "]"
+    }
+    return "  ✗  " + from_name + "  [" + status + "]"
+}
+
+// 计数 → 摘要行文本（列表首行）
+fn hr_ui_summary_line(total: i64, ok: i64, problems: i64, unchanged: i64, skipped: i64) -> String {
+    var s = "共 " + f"{total}" + " 项："
+    s = s + f"{ok}" + " 可执行"
+    if problems > 0 {
+        s = s + " / " + f"{problems}" + " 需注意"
+    }
+    if unchanged > 0 {
+        s = s + " / " + f"{unchanged}" + " 未更改"
+    }
+    if skipped > 0 {
+        s = s + " / " + f"{skipped}" + " 已排除"
+    }
+    return s
+}
+
+// 执行统计 → 结果行文本
+fn hr_ui_result_line(renamed: i64, failed: i64, skipped: i64, action: String) -> String {
+    var s = action + "：" + f"{renamed}" + " 成功"
+    if failed > 0 {
+        s = s + " / " + f"{failed}" + " 失败"
+    }
+    if skipped > 0 {
+        s = s + " / " + f"{skipped}" + " 跳过"
+    }
+    return s
+}
+
+// AI 生成规则 → 预览行文本（确认用摘要；生成物永不直接改文件，§8.5 纪律）
+fn hr_ui_rule_line(rule: HrRule) -> String {
+    var s = "  规则[" + rule.kind + "]"
+    if !rule.enabled {
+        s = s + "（禁用）"
+    }
+    if rule.kind == "replace" {
+        s = s + "  " + hr_bstr(rule.body, "find", "") + " → " + hr_bstr(rule.body, "with", "")
+    }
+    return s
+}

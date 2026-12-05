@@ -1,0 +1,234 @@
+// hr_session —— 会话层：UI 无关的状态机（headless 可断言）
+// 职责：持有 roots/规则/条目/计划行 + 排除集；提供加载、重规划、
+// 批量包含/排除、应用、撤销等操作；所有操作返回新状态（值语义）。
+// 不做打印、不做渲染——CLI 与 ui{} 界面共同驱动本层。
+
+struct HrSession {
+    roots: Vec<String>
+    scan_opt: HrScanOptions
+    profile: String
+    sep: String
+    rules: Vec<HrRule>
+    entries: Vec<HrEntry>
+    rows: Vec<HrPlanRow>
+    excluded: Vec<i64>
+    overrides: Map          // A9 手动编辑：entry_path → 目标名
+    selected: Vec<i64>      // P1 选择层（UI 态，不进日志）
+    journal_path: String
+    last_renamed: i64
+    last_failed: i64
+    last_skipped: i64
+    last_ok: bool
+}
+
+fn hr_session_new(profile: String, sep: String, journal_path: String) -> HrSession {
+    return HrSession {
+        roots: [], scan_opt: hr_scan_default_options(), profile: profile, sep: sep,
+        rules: [], entries: [], rows: [], excluded: [], overrides: Map.new(), selected: [],
+        journal_path: journal_path,
+        last_renamed: 0, last_failed: 0, last_skipped: 0, last_ok: true,
+    }
+}
+
+fn hr_ses_with_rows(ses: HrSession) -> HrSession {
+    var s2 = ses
+    s2.rows = hr_build_plan_ov(s2.entries, s2.rules, hr_fs_preset(s2.profile), s2.sep, s2.excluded, s2.overrides)
+    return s2
+}
+
+// 加载根目录（重扫 + 重规划；清空排除集）
+fn hr_ses_load(ses: HrSession, roots: Vec<String>) -> HrSession {
+    var s2 = ses
+    s2.roots = roots
+    s2.entries = hr_scan_roots(roots, s2.scan_opt, s2.sep)
+    s2.excluded = []
+    s2.overrides = Map.new()
+    s2.selected = []
+    return hr_ses_with_rows(s2)
+}
+
+// 替换规则栈并重规划
+fn hr_ses_set_rules(ses: HrSession, rules: Vec<HrRule>) -> HrSession {
+    var s2 = ses
+    s2.rules = rules
+    return hr_ses_with_rows(s2)
+}
+
+// 仅重规划（条目可能已被上次 apply 改名）
+fn hr_ses_replan(ses: HrSession) -> HrSession {
+    var s2 = ses
+    s2.entries = hr_scan_roots(s2.roots, s2.scan_opt, s2.sep)
+    return hr_ses_with_rows(s2)
+}
+
+// 单行排除/恢复（v=true 恢复参与）
+fn hr_ses_set_included(ses: HrSession, index: i64, v: bool) -> HrSession {
+    var s2 = ses
+    var ex: Vec<i64> = []
+    var i = 0
+    while i < s2.excluded.len() {
+        if s2.excluded[i] != index {
+            ex.push(s2.excluded[i])
+        }
+        i += 1
+    }
+    if !v {
+        ex.push(index)
+    }
+    s2.excluded = ex
+    return hr_ses_with_rows(s2)
+}
+
+fn hr_ses_include_all(ses: HrSession) -> HrSession {
+    var s2 = ses
+    s2.excluded = []
+    return hr_ses_with_rows(s2)
+}
+
+fn hr_ses_include_none(ses: HrSession) -> HrSession {
+    var s2 = ses
+    var ex: Vec<i64> = []
+    var i = 0
+    while i < s2.rows.len() {
+        ex.push(s2.rows[i].index)
+        i += 1
+    }
+    s2.excluded = ex
+    return hr_ses_with_rows(s2)
+}
+
+fn hr_ses_invert(ses: HrSession) -> HrSession {
+    var s2 = ses
+    var ex: Vec<i64> = []
+    var i = 0
+    while i < s2.rows.len() {
+        var was_ex = false
+        var j = 0
+        while j < s2.excluded.len() {
+            if s2.excluded[j] == s2.rows[i].index {
+                was_ex = true
+            }
+            j += 1
+        }
+        if !was_ex {
+            ex.push(s2.rows[i].index)
+        }
+        i += 1
+    }
+    s2.excluded = ex
+    return hr_ses_with_rows(s2)
+}
+
+// 只保留可执行行（其余排除）
+fn hr_ses_only_ok(ses: HrSession) -> HrSession {
+    var s2 = ses
+    var ex: Vec<i64> = []
+    var i = 0
+    while i < s2.rows.len() {
+        if s2.rows[i].status != "ok" {
+            ex.push(s2.rows[i].index)
+        }
+        i += 1
+    }
+    s2.excluded = ex
+    return hr_ses_with_rows(s2)
+}
+
+// 计数快照（界面底栏数据源）
+struct HrCounts {
+    total: i64
+    ok: i64
+    unchanged: i64
+    skipped: i64
+    problems: i64   // collision + invalid + reserved + too_long
+}
+
+fn hr_ses_counts(rows: Vec<HrPlanRow>) -> HrCounts {
+    var c = HrCounts { total: rows.len(), ok: 0, unchanged: 0, skipped: 0, problems: 0 }
+    var i = 0
+    while i < rows.len() {
+        let st = rows[i].status
+        if st == "ok" {
+            c.ok += 1
+        } else if st == "unchanged" {
+            c.unchanged += 1
+        } else if st == "skipped" {
+            c.skipped += 1
+        } else {
+            c.problems += 1
+        }
+        i += 1
+    }
+    return c
+}
+
+// 应用（先落日志后执行）→ 重扫重规划；结果写回 session 统计
+fn hr_ses_apply(ses: HrSession) -> HrSession {
+    var s2 = ses
+    let jrows = hr_journal_rows_from_plan(s2.rows)
+    if jrows.len() == 0 {
+        s2.last_ok = false
+        s2.last_renamed = 0
+        s2.last_failed = 0
+        s2.last_skipped = 0
+        return s2
+    }
+    let j = hr_journal_make(f"{now()}", now(), s2.journal_path, jrows)
+    if !hr_journal_save(j) {
+        s2.last_ok = false
+        s2.last_failed = -1
+        return s2
+    }
+    let r = hr_exec_apply(j)
+    var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+    match r {
+        Ok(x) { stats = x }
+        Err(e) {
+            s2.last_ok = false
+            s2.last_failed = -1
+            return s2
+        }
+    }
+    s2.last_renamed = stats.renamed
+    s2.last_failed = stats.failed
+    s2.last_skipped = stats.skipped
+    s2.last_ok = stats.failed == 0
+    // 执行后重扫：条目/计划行反映磁盘现状
+    s2.entries = hr_scan_roots(s2.roots, s2.scan_opt, s2.sep)
+    s2.excluded = []
+    s2 = hr_ses_with_rows(s2)
+    return s2
+}
+
+// 撤销最近一次（按 session 的日志路径）
+fn hr_ses_undo_last(ses: HrSession) -> HrSession {
+    var s2 = ses
+    let lr = hr_journal_load(s2.journal_path)
+    var j = hr_journal_make("", 0, s2.journal_path, [])
+    match lr {
+        Ok(x) { j = x }
+        Err(e) {
+            s2.last_ok = false
+            s2.last_failed = -1
+            return s2
+        }
+    }
+    let r = hr_exec_undo(j)
+    var stats = HrExecStats { renamed: 0, failed: 0, skipped: 0, two_phase: 0, log: "" }
+    match r {
+        Ok(x) { stats = x }
+        Err(e) {
+            s2.last_ok = false
+            s2.last_failed = -1
+            return s2
+        }
+    }
+    s2.last_renamed = stats.renamed
+    s2.last_failed = stats.failed
+    s2.last_skipped = stats.skipped
+    s2.last_ok = stats.failed == 0
+    s2.entries = hr_scan_roots(s2.roots, s2.scan_opt, s2.sep)
+    s2.excluded = []
+    s2 = hr_ses_with_rows(s2)
+    return s2
+}

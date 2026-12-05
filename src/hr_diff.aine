@@ -1,0 +1,105 @@
+// hr_diff —— 字符级 diff（预览高亮用）
+// 经典 LCS 动态规划（文件名短，O(n·m) 可接受）；产出 (op, text) 片段流。
+// op: 0 = 相同, 1 = 新增(insert), 2 = 删除(delete)
+
+struct HrSpan {
+    op: i32
+    text: String
+}
+
+// 追加片段（同 op 相邻自动合并；值语义：返回新列表）
+fn hr_spans_add(spans: Vec<HrSpan>, op: i32, text: String) -> Vec<HrSpan> {
+    var out = spans
+    if out.len() > 0 {
+        let last = out[out.len() - 1]
+        if last.op == op {
+            var tmp: Vec<HrSpan> = []
+            var i = 0
+            while i < out.len() - 1 {
+                tmp.push(out[i])
+                i += 1
+            }
+            tmp.push(HrSpan { op: op, text: last.text + text })
+            return tmp
+        }
+    }
+    out.push(HrSpan { op: op, text: text })
+    return out
+}
+
+// LCS 打平表（(n+1) x (m+1)）
+fn hr_diff_lcs_table(a: String, b: String) -> Vec<i64> {
+    let n = a.len()
+    let m = b.len()
+    var t: Vec<i64> = []
+    let total = (n + 1) * (m + 1)
+    var z = 0
+    while z < total {
+        t.push(0)
+        z += 1
+    }
+    var r = n - 1
+    while r >= 0 {
+        var c = m - 1
+        while c >= 0 {
+            let idx = r * (m + 1) + c
+            let down = t[(r + 1) * (m + 1) + c]
+            let right = t[r * (m + 1) + c + 1]
+            let diag = t[(r + 1) * (m + 1) + c + 1]
+            if a[r..r + 1] == b[c..c + 1] {
+                t[idx] = diag + 1
+            } else {
+                if down >= right {
+                    t[idx] = down
+                } else {
+                    t[idx] = right
+                }
+            }
+            c -= 1
+        }
+        r -= 1
+    }
+    return t
+}
+
+fn hr_diff_at(t: Vec<i64>, m: i64, r: i64, c: i64) -> i64 {
+    return t[r * (m + 1) + c]
+}
+
+// 主入口：旧名 → 新名的片段流
+fn hr_diff(a: String, b: String) -> Vec<HrSpan> {
+    var spans: Vec<HrSpan> = []
+    if a == b {
+        spans.push(HrSpan { op: 0, text: a })
+        return spans
+    }
+    let n = a.len()
+    let m = b.len()
+    let t = hr_diff_lcs_table(a, b)
+    var r = 0
+    var c = 0
+    while r < n && c < m {
+        if a[r..r + 1] == b[c..c + 1] {
+            spans = hr_spans_add(spans, 0, a[r..r + 1])
+            r += 1
+            c += 1
+        } else if hr_diff_at(t, m, r + 1, c) >= hr_diff_at(t, m, r, c + 1) {
+            // 跳过 a[r]（删除）
+            spans = hr_spans_add(spans, 2, a[r..r + 1])
+            r += 1
+        } else {
+            // 取 b[c]（新增）
+            spans = hr_spans_add(spans, 1, b[c..c + 1])
+            c += 1
+        }
+    }
+    while r < n {
+        spans = hr_spans_add(spans, 2, a[r..r + 1])
+        r += 1
+    }
+    while c < m {
+        spans = hr_spans_add(spans, 1, b[c..c + 1])
+        c += 1
+    }
+    return spans
+}

@@ -1,0 +1,63 @@
+// rename_script —— R12 用户脚本模板（Hyacine Rename hrp/1 协议）
+// 用户只需编辑 fn rename(ctx: Map) -> string：
+//   ctx 字段：name（完整文件名）/ dir（所在目录）/ ext（不含点）/ index（批内计数）
+// 返回新完整文件名；返回原名 = 不改名；非法名由引擎校验置 invalid。
+// ==== 协议主循环（hrp/1，模板固定勿改）====
+
+fn json_escape(s: String) -> String {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        let c = s[i..i + 1]
+        if c == "\"" {
+            out = out + "\\\""
+        } else if c == "\\" {
+            out = out + "\\\\"
+        } else {
+            out = out + c
+        }
+        i += 1
+    }
+    return out
+}
+
+fn main() {
+    var clean: Vec<String> = []
+    var i = 0
+    while i < cli_args.len() {
+        if cli_args[i] != "--" {
+            clean.push(cli_args[i])
+        }
+        i += 1
+    }
+    if clean.len() == 0 || clean[0] != "hrp1" {
+        print("本脚本是 Hyacine Rename 的 hrp/1 协议脚本，由引擎调用执行")
+        return
+    }
+    let req = read_line()
+    let obj = json_decode(req)
+    let rows = obj.get("rows").unwrap_or([])
+    var out = "{\"results\":["
+    var j = 0
+    while j < rows.len() {
+        if j > 0 {
+            out = out + ","
+        }
+        var ctx = Map.new()
+        ctx = rows[j]
+        let name = f"{ctx.get("name").unwrap_or("")}"
+        let renamed = rename(ctx)
+        out = out + "{\"i\":" + f"{j}" + ",\"name\":\"" + json_escape(renamed) + "\"}"
+        j += 1
+    }
+    out = out + "]}"
+    print(out)
+}
+
+// ==== 用户编辑区 ====
+
+// 示例：全部加前缀 "脚本_"
+fn rename(ctx: Map) -> String {
+    let name = f"{ctx.get("name").unwrap_or("")}"
+    return "脚本_" + name
+}

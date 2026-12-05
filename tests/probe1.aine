@@ -1,0 +1,52 @@
+module hr_text;
+import hr_text
+
+fn expect(cond: bool, msg: String) -> Result<i32, String> {
+    if cond {
+        return Ok(0)
+    }
+    return Err(msg)
+}
+
+@test
+fn t_lower_upper() -> Result<i32, String> {
+    return expect(hr_lower("AbC123") == "abc123" && hr_upper("aBc") == "ABC" && hr_upper("照片.jpg") == "照片.JPG", "lower/upper ASCII 折叠，非 ASCII 原样")
+}
+
+@test
+fn t_eq_ci() -> Result<i32, String> {
+    return expect(hr_eq_ci("Photo.TXT", "photo.txt") && !hr_eq_ci("Photo", "Photos"), "大小写无关相等")
+}
+
+@test
+fn t_utf8_len() -> Result<i32, String> {
+    return expect(hr_utf8_len("abc") == 3 && hr_utf8_len("照片") == 6 && hr_utf8_len("a照") == 4, "UTF-8 字节长度")
+}
+
+@test
+fn t_pad() -> Result<i32, String> {
+    return expect(hr_pad_int(7, 3) == "007" && hr_pad_int(123, 2) == "123" && hr_pad_int(0, 2) == "00", "补零")
+}
+
+@test
+fn t_replace() -> Result<i32, String> {
+    return expect(hr_replace_all("a-b-c", "-", "+") == "a+b+c" && hr_replace_first("a-a", "a", "b") == "b-a" && hr_replace_all("abc", "", "x") == "abc", "全文/首次替换")
+}
+
+@test
+fn t_split_name() -> Result<i32, String> {
+    let a = hr_split_name("photo.TXT")
+    let b = hr_split_name(".git")
+    let c = hr_split_name("noext")
+    return expect(a.stem == "photo" && a.ext == "TXT" && b.ext == "" && b.stem == ".git" && c.ext == "" && c.stem == "noext", "stem/ext 拆分")
+}
+
+@test
+fn t_parse() -> Result<i32, String> {
+    return expect(hr_parse_int("42") == 42 && hr_parse_int("-7") == -7 && hr_parse_int("x") == -1 && hr_parse_int("12a") == -1, "安全整数解析")
+}
+
+@test
+fn t_escape() -> Result<i32, String> {
+    return expect(hr_escape_re("a.b(c)") == "a\\.b\\(c\\)", "正则元字符转义")
+}

@@ -1,0 +1,131 @@
+// hr_fsprofile —— 文件系统安全规则（数据化：大小写折叠/非法字符/保留名/长度上限）
+// FsProfile 描述大小写折叠、非法字符、保留名、名称/路径长度上限，
+// 使 NTFS/ext4/FAT32 规则集在任何机器上都能被单元测试覆盖。
+
+// 长度单位：0 = UTF-16 码元（NTFS/FAT32），1 = UTF-8 字节（ext4）
+struct HrFs {
+    name: String
+    case_insensitive: bool
+    illegal: String
+    reserved: Vec<String>
+    name_max: i64
+    len_unit: i32
+    path_max: i64
+}
+
+fn hr_fs_reserved_names() -> Vec<String> {
+    var v: Vec<String> = []
+    v.push("CON")
+    v.push("PRN")
+    v.push("AUX")
+    v.push("NUL")
+    var i = 1
+    while i <= 9 {
+        v.push("COM" + f"{i}")
+        i += 1
+    }
+    i = 1
+    while i <= 9 {
+        v.push("LPT" + f"{i}")
+        i += 1
+    }
+    return v
+}
+
+fn hr_fs_preset(pname: String) -> HrFs {
+    let key = hr_upper(pname)
+    if key == "EXT4" || key == "EXT" || key == "LINUX" {
+        return HrFs { name: "ext4", case_insensitive: false, illegal: "/", reserved: [], name_max: 255, len_unit: 1, path_max: 0 }
+    }
+    if key == "FAT32" || key == "FAT" || key == "USB" {
+        return HrFs { name: "FAT32", case_insensitive: true, illegal: "<>:\"/\\|?*", reserved: hr_fs_reserved_names(), name_max: 255, len_unit: 0, path_max: 260 }
+    }
+    if key == "EXFAT" {
+        return HrFs { name: "exFAT", case_insensitive: true, illegal: "<>:\"/\\|?*", reserved: [], name_max: 255, len_unit: 0, path_max: 0 }
+    }
+    // 默认 NTFS
+    return HrFs { name: "NTFS", case_insensitive: true, illegal: "<>:\"/\\|?*", reserved: hr_fs_reserved_names(), name_max: 255, len_unit: 0, path_max: 260 }
+}
+
+// 名称中首个非法字符的码点；无 → -1
+fn hr_fs_illegal_hit(fs: HrFs, name: String) -> i64 {
+    var i = 0
+    while i < name.len() {
+        let cp = name.codepoint_at(i)
+        var j = 0
+        while j < fs.illegal.len() {
+            if cp == fs.illegal.codepoint_at(j) {
+                return cp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+// 保留名命中（stem 折叠比较，忽略大小写，仅大小写不敏感文件系统启用；返回命中项或 ""）
+fn hr_fs_reserved_hit(fs: HrFs, stem: String) -> String {
+    if !fs.case_insensitive {
+        return ""
+    }
+    // stem 去掉尾部的点后比较（Windows: "CON." 与 "CON" 等价）
+    var base = stem
+    while base.len() > 0 && base[base.len() - 1..base.len()] == "." {
+        base = base[0..base.len() - 1]
+    }
+    var i = 0
+    while i < fs.reserved.len() {
+        if hr_eq_ci(base, fs.reserved[i]) {
+            return fs.reserved[i]
+        }
+        i += 1
+    }
+    return ""
+}
+
+// 名称长度（按 fs 的单位）
+fn hr_fs_name_len(fs: HrFs, name: String) -> i64 {
+    if fs.len_unit == 1 {
+        return hr_utf8_len(name)
+    }
+    // UTF-16 码元：BMP 内 1，增补平面 2
+    var n = 0
+    var i = 0
+    while i < name.len() {
+        let cp = name.codepoint_at(i)
+        if cp >= 0x10000 {
+            n += 2
+        } else {
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+// 全路径长度（dir + 分隔符 + name；dir 为空按 name 计）
+fn hr_fs_path_len(fs: HrFs, dir: String, name: String) -> i64 {
+    var total = hr_fs_name_len(fs, name)
+    if dir.len() > 0 {
+        total += 1 + hr_fs_name_len(fs, dir)
+    }
+    return total
+}
+
+// 新名综合检查（一次算齐，validate 直接用）
+struct HrNameCheck {
+    bad_cp: i64       // 首个非法字符码点，-1 无
+    reserved: String  // 命中的保留名，"" 无
+    name_len: i64
+    path_len: i64
+}
+
+fn hr_fs_check_name(fs: HrFs, dir: String, name: String, stem: String) -> HrNameCheck {
+    return HrNameCheck {
+        bad_cp: hr_fs_illegal_hit(fs, name),
+        reserved: hr_fs_reserved_hit(fs, stem),
+        name_len: hr_fs_name_len(fs, name),
+        path_len: hr_fs_path_len(fs, dir, name),
+    }
+}

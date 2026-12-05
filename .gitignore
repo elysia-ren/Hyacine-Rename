@@ -1,0 +1,40 @@
+# ── 构建产物 ──
+target/
+**/target/
+*.pdb
+*.exe
+!tools/.gitkeep
+*.lib
+*.obj
+*.o
+
+# ── 分发包（发布到 GitHub Release，不进 git）──
+dist/
+*.zip
+Hyacine-Rename-*-win64-setup.exe
+
+# ── 本地二进制（引擎生成物 src/build/main_gen.rs 需要入库：它是 cargo build 的输入）──
+src/build/ui_main_gen.rs
+src/main.exe
+
+# ── 测试运行残留（只保留源码与语料）──
+tests/_*/
+tests/build/
+tests/*.log
+tests/tmp/
+
+# ── 本机私有笔记（不进仓库）──
+_local-notes/
+
+# ── 本机数据 ──
+*.WebView2/
+settings.json
+hyacine-journal.jsonl
+
+# ── 系统/编辑器 ──
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp

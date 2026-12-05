@@ -1,0 +1,166 @@
+// ui_actions —— 界面回调（加载 / 应用 / 撤销 / 仅看可执行 / 刷新）
+// 持有会话状态（@global g_ses），驱动 hr_session 状态机并刷新列表。
+// 值语义：session 的每个操作都返回新状态，回调里整体写回 @global。
+
+@global var g_ses: HrSession = hr_session_new("NTFS", "\\", "hyacine-journal.jsonl")
+@global var g_loaded: bool = false
+// 句柄（ui{} 按名字绑定；声明在此供回调与其他入口共用）
+@global var g_input: i32 = 0
+@global var g_list: i32 = 0
+// 测试接缝：headless 直驱回调时覆盖路径输入（真 UI 留空）
+@global var g_path_override: String = ""
+
+// AI 助手（03-UI §5.1 / 01-总体 §8.5）：生成 → 预览 → 确认入会话；生成物永不直接改文件
+@global var g_ai_input: i32 = 0          // 描述输入框句柄（ui{} 按名绑定；生成时 get_text 取文本）
+@global var g_ai_sidecar: String = ""     // 侧车路径覆盖（设置项；空 = 自动探测候选）
+@global var g_ai_demo: bool = false       // 测试接缝：demo 假流（无凭据连通性验证）
+@global var g_ai_rules: Vec<HrRule> = []  // 最近一次 AI 生成的规则组（未应用）
+@global var g_ai_last_msg: String = ""    // 最近一条 AI 提示（headless 断言接缝）
+
+// 刷新预览列表（列表首行 = 摘要，其余 = 计划行）
+fn ui_refresh() {
+    listbox_clear(g_list)
+    let c = hr_ses_counts(g_ses.rows)
+    listbox_add(g_list, hr_ui_summary_line(c.total, c.ok, c.problems, c.unchanged, c.skipped))
+    var i = 0
+    while i < g_ses.rows.len() {
+        let r = g_ses.rows[i]
+        listbox_add(g_list, hr_ui_row_line(r.status, r.from_name, r.to_name, r.detail))
+        i += 1
+    }
+}
+
+fn ui_on_load() {
+    var root: String = get_text(g_input)
+    if root.len() == 0 && g_path_override.len() > 0 {
+        root = g_path_override
+    }
+    if root.len() == 0 {
+        listbox_clear(g_list)
+        listbox_add(g_list, "请先输入文件夹路径")
+        return
+    }
+    g_ses = hr_ses_load(g_ses, [root])
+    g_loaded = true
+    ui_refresh()
+}
+
+fn ui_on_apply() {
+    if !g_loaded {
+        listbox_clear(g_list)
+        listbox_add(g_list, "尚未加载文件夹")
+        return
+    }
+    g_ses = hr_ses_apply(g_ses)
+    ui_refresh()
+    listbox_add(g_list, hr_ui_result_line(g_ses.last_renamed, g_ses.last_failed, g_ses.last_skipped, "应用"))
+}
+
+fn ui_on_undo() {
+    if !g_loaded {
+        listbox_clear(g_list)
+        listbox_add(g_list, "尚未加载文件夹")
+        return
+    }
+    g_ses = hr_ses_undo_last(g_ses)
+    ui_refresh()
+    listbox_add(g_list, hr_ui_result_line(g_ses.last_renamed, g_ses.last_failed, g_ses.last_skipped, "撤销"))
+}
+
+fn ui_on_only_ok() {
+    if !g_loaded {
+        return
+    }
+    g_ses = hr_ses_only_ok(g_ses)
+    ui_refresh()
+}
+
+fn ui_on_include_all() {
+    if !g_loaded {
+        return
+    }
+    g_ses = hr_ses_include_all(g_ses)
+    ui_refresh()
+}
+
+// 侧车定位：显式覆盖优先（不存在 → 缺失，供设置与测试语义）→ 安装布局 → 开发布局
+fn hr_ai_sidecar_path() -> String {
+    if g_ai_sidecar.len() > 0 {
+        if file_exists(g_ai_sidecar) {
+            return g_ai_sidecar
+        }
+        return ""
+    }
+    if file_exists("ai\\hyacine-ai.exe") {
+        return "ai\\hyacine-ai.exe"
+    }
+    if file_exists("..\\ai\\hyacine-ai.exe") {
+        return "..\\ai\\hyacine-ai.exe"
+    }
+    if file_exists("..\\ai-sidecar\\target\\release\\hyacine-ai.exe") {
+        return "..\\ai-sidecar\\target\\release\\hyacine-ai.exe"
+    }
+    return ""
+}
+
+// AI 生成：描述 + 会话样例 → 侧车 → 规则组预览（只进列表，不动会话）
+fn ui_on_ai_generate() {
+    let exe = hr_ai_sidecar_path()
+    if exe.len() == 0 {
+        g_ai_last_msg = "AI 侧车缺失"
+        listbox_clear(g_list)
+        listbox_add(g_list, g_ai_last_msg + "：未找到 hyacine-ai.exe")
+        listbox_add(g_list, "请把侧车放在 ai\\ 目录，或在设置中指定侧车路径")
+        return
+    }
+    var samples: Vec<String> = []
+    var i = 0
+    while i < g_ses.rows.len() && samples.len() < 5 {
+        samples.push(g_ses.rows[i].from_name)
+        i += 1
+    }
+    let r = hr_ai_call(exe, hr_ai_build_request(get_text(g_ai_input), samples, g_ai_demo))
+    g_ai_rules = []
+    if !r.ok {
+        g_ai_last_msg = "AI 生成失败"
+        listbox_clear(g_list)
+        listbox_add(g_list, g_ai_last_msg + ": " + r.error)
+        if r.not_configured {
+            listbox_add(g_list, "未配置部署/凭据：请先在设置中注册部署并写入钥匙串凭据")
+        }
+        listbox_add(g_list, "AI 生成物需确认后应用，不会直接改动文件")
+        return
+    }
+    g_ai_rules = hr_rules_from_val(r.payload.get("rules").unwrap_or([]))
+    listbox_clear(g_list)
+    if g_ai_rules.len() == 0 {
+        g_ai_last_msg = "AI 未返回可用规则组"
+        listbox_add(g_list, g_ai_last_msg)
+        let raw = f"{r.payload.get("raw").unwrap_or("")}"
+        if raw.len() > 0 {
+            listbox_add(g_list, "原始输出: " + raw)
+        }
+        return
+    }
+    g_ai_last_msg = "AI 生成预览"
+    listbox_add(g_list, "AI 生成预览（" + f"{g_ai_rules.len()}" + " 条）——确认后点 [应用 AI 规则]")
+    var k = 0
+    while k < g_ai_rules.len() {
+        listbox_add(g_list, hr_ui_rule_line(g_ai_rules[k]))
+        k += 1
+    }
+}
+
+// 确认应用：预览过的规则组入会话（重命名仍走既有 [应用] 的日志/撤销管线）
+fn ui_on_ai_apply() {
+    if g_ai_rules.len() == 0 {
+        g_ai_last_msg = "尚无 AI 生成规则"
+        listbox_clear(g_list)
+        listbox_add(g_list, g_ai_last_msg + "：先输入描述并点 [AI 生成]")
+        return
+    }
+    g_ses = hr_ses_set_rules(g_ses, g_ai_rules)
+    ui_refresh()
+    g_ai_last_msg = "AI 规则已入会话"
+    listbox_add(g_list, g_ai_last_msg + "（" + f"{g_ai_rules.len()}" + " 条）——点 [应用] 执行改名")
+}

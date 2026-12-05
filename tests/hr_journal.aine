@@ -1,0 +1,128 @@
+// hr_journal —— 撤销日志（JSONL）：先落盘后执行；undo 前逐条校验
+// 行格式：
+//   {"t":"head","id":...,"created":...,"roots":[...],"app":"hyacine-rename/1.0"}
+//   {"t":"row","i":0,"from":"...","to":"...","to_dir":"...","two_phase":false,"size":...,"mtime":...}
+//   {"t":"end","renamed":N,"failed":0}
+// 所有路径字段均为完整路径（含 to_dir 组合后的目标全路径）。
+
+struct HrJournalRow {
+    from_path: String
+    to_path: String
+    two_phase: bool
+    size: i64
+    mtime: i64
+    status: String   // pending / done / failed（执行期更新重写整文件）
+}
+
+struct HrJournal {
+    id: String
+    created: i64
+    path: String
+    rows: Vec<HrJournalRow>
+}
+
+fn hr_journal_make(id: String, created: i64, path: String, rows: Vec<HrJournalRow>) -> HrJournal {
+    return HrJournal { id: id, created: created, path: path, rows: rows }
+}
+
+// 序列化整份日志为 JSONL 文本
+fn hr_journal_serialize(j: HrJournal) -> String {
+    var out = ""
+    var head = Map.new()
+    head.set("t", "head")
+    head.set("id", j.id)
+    head.set("created", j.created)
+    head.set("app", "hyacine-rename/1.0")
+    out = out + json_encode(head) + "\n"
+    var i = 0
+    while i < j.rows.len() {
+        let r = j.rows[i]
+        var m = Map.new()
+        m.set("t", "row")
+        m.set("i", i)
+        m.set("from", r.from_path)
+        m.set("to", r.to_path)
+        m.set("two_phase", r.two_phase)
+        m.set("size", r.size)
+        m.set("mtime", r.mtime)
+        m.set("st", r.status)
+        out = out + json_encode(m) + "\n"
+        i += 1
+    }
+    var end = Map.new()
+    end.set("t", "end")
+    end.set("renamed", 0)
+    out = out + json_encode(end) + "\n"
+    return out
+}
+
+// 落盘（执行前调用）
+fn hr_journal_save(j: HrJournal) -> bool {
+    return write_file(j.path, hr_journal_serialize(j))
+}
+
+// 读取日志（按行 json_decode）
+fn hr_journal_load(path: String) -> Result<HrJournal, String> {
+    let content = read_file(path)
+    if content.len() >= 17 && content[0..17] == "[read_file error:" {
+        return Err("日志文件无法读取: " + path)
+    }
+    var id = ""
+    var created = 0
+    var rows: Vec<HrJournalRow> = []
+    var line_start = 0
+    var i = 0
+    while i <= content.len() {
+        let at_end = i == content.len()
+        if at_end || content[i..i + 1] == "\n" {
+            var line = content[line_start..i]
+            if line.len() > 0 && line[line.len() - 1..line.len()] == "\n" {
+                line = line[0..line.len() - 1]
+            }
+            if line.len() > 0 {
+                let obj = json_decode(line)
+                let t = f"{obj.get("t").unwrap_or("")}"
+                if t == "head" {
+                    id = f"{obj.get("id").unwrap_or("")}"
+                    let c = f"{obj.get("created").unwrap_or("0")}"
+                    created = hr_parse_int(c)
+                } else if t == "row" {
+                    let f = f"{obj.get("from").unwrap_or("")}"
+                    let to = f"{obj.get("to").unwrap_or("")}"
+                    let tp = f"{obj.get("two_phase").unwrap_or("false")}"
+                    let sz = hr_parse_int(f"{obj.get("size").unwrap_or("0")}")
+                    let mt = hr_parse_int(f"{obj.get("mtime").unwrap_or("0")}")
+                    let st = f"{obj.get("st").unwrap_or("done")}"
+                    rows.push(HrJournalRow {
+                        from_path: f, to_path: to,
+                        two_phase: tp == "true", size: sz, mtime: mt, status: st,
+                    })
+                }
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    if id.len() == 0 {
+        return Err("日志缺少 head 行")
+    }
+    return Ok(HrJournal { id: id, created: created, path: path, rows: rows })
+}
+
+// 从计划行构造日志行
+fn hr_journal_rows_from_plan(rows: Vec<HrPlanRow>) -> Vec<HrJournalRow> {
+    var out: Vec<HrJournalRow> = []
+    var i = 0
+    while i < rows.len() {
+        let r = rows[i]
+        if r.included && r.status == "ok" {
+            let to_path = hr_join_path(r.to_dir, r.to_name, "\\")
+            out.push(HrJournalRow {
+                from_path: r.entry_path, to_path: to_path,
+                two_phase: r.two_phase, size: r.size, mtime: r.mtime, status: "pending",
+            })
+        }
+        i += 1
+    }
+    return out
+}

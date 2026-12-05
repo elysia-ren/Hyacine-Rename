@@ -1,0 +1,16 @@
+[package]
+name = "hyacine-ai"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "hyacine-ai"
+path = "src/main.rs"
+
+[dependencies]
+umber-ffi = { path = "../vendor/umber/umber-ffi" }
+
+serde_json = "1"
+
+[profile.release]
+opt-level = 2

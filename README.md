@@ -13,6 +13,16 @@ Windows 批量文件重命名工具。扫描目录 → 按规则栈生成改名�
 - **JS 脚本规则**：`function rename(ctx)` 返回新文件名，本地求值，支持试跑
 - **AI 助手**：自然语言生成规则或脚本，经 [Umber](https://github.com/elysia-ren/Umber) 模型运行时（内置厂商预设、系统钥匙串存密钥），生成结果进预览确认后才落地
 
+## 参考
+
+功能与交互设计上参考了以下开源重命名工具（全部代码为本项目独立编写，未复制或移植上述项目的源码）：
+
+- [ZRename](https://github.com/TheHolyOneZ/ZRename) —— 规则栈 + 计划先行 + 可重启撤销的整体形态
+- [Szyszka](https://github.com/qarmin/szyszka) —— 大批量扫描与规则执行的性能取舍
+- [KRename](https://apps.kde.org/krename/) —— 模板 token 与元数据（EXIF/ID3）参与命名
+- [FreeReNamer](https://github.com/robinfriedli/freerenamer) —— 脚本规则与多套预设配置
+- [den4b ReNamer](https://www.den4b.com/products/renamer) —— 规则类型划分与保护词（protect）概念
+
 ## 目录
 
 ```

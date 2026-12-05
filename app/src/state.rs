@@ -11,8 +11,10 @@ use crate::engine::{
     hr_ses_include_all, hr_ses_load, hr_ses_only_ok, hr_ses_replan, hr_ses_restore_selected,
     hr_ses_select_all, hr_ses_select_invert, hr_ses_select_none, hr_ses_select_status,
     hr_ses_set_rules, hr_ses_undo_last, hr_session_new, hr_script_batch, hr_script_cfg,
-    hr_view_remove, hr_view_save, HrRule, HrSession, HrView, __Map, __Val,
+    hr_plan_apply_rules, hr_plan_assemble, hr_ses_set_rows, hr_view_remove, hr_view_save, HrPlanName,
+    HrRule, HrSession, HrView, __Map, __Val,
 };
+use crate::jscript;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -205,6 +207,104 @@ fn entry_field(e: &Value, field: &str) -> String {
         .to_string()
 }
 
+// ── 带 JS 脚本规则的规划 ──
+// JS 规则参与规则栈顺序：用引擎的「算名段」按切片算出上游中间名 → 宿主沙箱执行 JS →
+// 把输出作为下一段算名的起点，最后统一走「装配段」做校验/占用/冲突判定。
+fn has_enabled_js(rules: &[HrRule]) -> bool {
+    rules.iter().any(|r| r.enabled && r.kind == "jscript")
+}
+
+fn js_source(rule: &HrRule) -> String {
+    match rule.body.get("source") {
+        Some(__Val::S(t)) => t.clone(),
+        _ => String::new(),
+    }
+}
+
+fn replan_with_js(session: HrSession) -> Result<HrSession, String> {
+    if !has_enabled_js(&session.rules) {
+        return Ok(session);
+    }
+    let fs = hr_fs_preset(session.profile.clone());
+    let sep = session.sep.clone();
+    let entries = session.entries.clone();
+    let rules = session.rules.clone();
+
+    let mut acc: Vec<HrPlanName> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < rules.len() {
+        let is_js = rules[i].enabled && rules[i].kind == "jscript";
+        if !is_js {
+            i += 1;
+            continue;
+        }
+        // 上游规则段：从当前中间态续算
+        let (starts, dirs) = names_and_dirs(&acc);
+        acc = hr_plan_apply_rules(
+            entries.clone(),
+            rules[start..i].to_vec(),
+            fs.clone(),
+            sep.clone(),
+            starts,
+            dirs,
+        );
+        // 沙箱执行本段 JS
+        let src = js_source(&rules[i]);
+        let mut rows: Vec<jscript::JsRow> = Vec::with_capacity(acc.len());
+        for (idx, n) in acc.iter().enumerate() {
+            rows.push(jscript::JsRow {
+                name: n.name.clone(),
+                ext: entries
+                    .get(idx)
+                    .map(|e| e.ext.clone())
+                    .unwrap_or_default(),
+                dir: n.to_dir.clone(),
+                index: idx as i64 + 1,
+            });
+        }
+        let outs = jscript::apply(&src, &rows)?;
+        for (idx, v) in outs.into_iter().enumerate() {
+            if idx < acc.len() {
+                acc[idx].name = v;
+            }
+        }
+        start = i + 1;
+        i += 1;
+    }
+
+    // 末尾规则段
+    let (starts, dirs) = names_and_dirs(&acc);
+    acc = hr_plan_apply_rules(
+        entries.clone(),
+        rules[start..].to_vec(),
+        fs.clone(),
+        sep.clone(),
+        starts,
+        dirs,
+    );
+
+    let rows = hr_plan_assemble(
+        entries,
+        acc,
+        fs,
+        sep,
+        session.excluded.clone(),
+        session.overrides.clone(),
+    );
+    Ok(hr_ses_set_rows(session, rows))
+}
+
+fn names_and_dirs(acc: &[HrPlanName]) -> (Vec<String>, Vec<String>) {
+    let mut names: Vec<String> = Vec::with_capacity(acc.len());
+    let mut dirs: Vec<String> = Vec::with_capacity(acc.len());
+    for n in acc {
+        names.push(n.name.clone());
+        dirs.push(n.to_dir.clone());
+    }
+    (names, dirs)
+}
+
 // 每批执行的独立日志路径：%LOCALAPPDATA%\Hyacine Rename\journals\<时间戳>-<n>.jsonl
 fn next_journal_path() -> String {
     let dir = data_dir().join("journals");
@@ -228,6 +328,12 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
     let req: Value = serde_json::from_str(msg).ok()?;
     let cmd = req.get("cmd").and_then(|v| v.as_str())?.to_string();
     let mut g = st.lock().unwrap();
+    // 规则含 JS 脚本时，用「分段规划」刷新计划行（JS 参与栈顺序；无 JS 规则时零开销）
+    if has_enabled_js(&g.session.rules) {
+        if let Ok(next) = replan_with_js(g.session.clone()) {
+            g.session = next;
+        }
+    }
     let mut status = String::new();
     let mut execution: Option<Value> = None;
     let mut ai_ok = false;
@@ -619,6 +725,39 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
             let i = req.get("index").and_then(|v| v.as_i64()).unwrap_or(-1);
             g.session = hr_ov_clear(g.session.clone(), i);
             status = "已清除该行改写".to_string();
+        }
+        "script_test_js" => {
+            // 宿主沙箱试跑：3 个样例，5 秒预算；结果回页面显示
+            let source = req.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let samples = [
+                ("IMG_1001.jpg", "jpg"),
+                ("report.pdf", "pdf"),
+                (" IMG_ 2.PNG ", "PNG"),
+            ];
+            let rows: Vec<jscript::JsRow> = samples
+                .iter()
+                .enumerate()
+                .map(|(i, (n, e))| jscript::JsRow {
+                    name: (*n).to_string(),
+                    ext: (*e).to_string(),
+                    dir: "C:/demo".to_string(),
+                    index: i as i64 + 1,
+                })
+                .collect();
+            let payload = match jscript::apply(&source, &rows) {
+                Ok(outs) => {
+                    let list: Vec<Value> = samples
+                        .iter()
+                        .zip(outs.iter())
+                        .map(|((from, _), to)| {
+                            json!({ "from": from, "to": to, "ok": to != from })
+                        })
+                        .collect();
+                    json!({ "event": "script_test_js", "ok": true, "rows": list })
+                }
+                Err(e) => json!({ "event": "script_test_js", "ok": false, "error": e }),
+            };
+            return Some(eval(&payload));
         }
         "set_js_overrides" => {
             // JS 脚本规则的覆盖集合：set 写入 / clear 清除（键为行 index）
@@ -1058,4 +1197,88 @@ fn eval(v: &Value) -> EngineEvent {
         "window.__engineEvent && window.__engineEvent({})",
         serde_json::to_string(v).unwrap_or_else(|_| "{}".into())
     ))
+}
+
+#[cfg(test)]
+mod plan_with_js_tests {
+    use super::*;
+    use crate::engine::{HrEntry, __Val};
+
+    fn entry(name: &str) -> HrEntry {
+        HrEntry {
+            path: format!("C:/sandbox/{}", name),
+            dir: "C:/sandbox".to_string(),
+            name: name.to_string(),
+            stem: String::new(),
+            ext: String::new(),
+            is_dir: false,
+            size: 0,
+            mtime: 0,
+        }
+    }
+
+    fn rule(kind: &str, params: &[(&str, &str)]) -> HrRule {
+        let mut body = __Map::<__Val>::new();
+        for (k, v) in params {
+            body.insert((*k).to_string(), (*v).to_string().into());
+        }
+        HrRule {
+            id: format!("{}-{}", kind, params.len()),
+            kind: kind.to_string(),
+            enabled: true,
+            scope_stem: true,
+            scope_ext: false,
+            protect: vec![],
+            body,
+        }
+    }
+
+    fn session_with(entries: Vec<HrEntry>, rules: Vec<HrRule>) -> HrSession {
+        let mut s = hr_session_new("NTFS".to_string(), "\\".to_string(), "C:/x/j.jsonl".to_string());
+        s.entries = entries;
+        s.rules = rules;
+        s
+    }
+
+    #[test]
+    fn js_sees_upstream_intermediate_name() {
+        // 规则栈：① 删除 IMG_ 前缀 → ② JS（把 001 换成 一号）→ ③ 加前缀 out_
+        let js = r#"function rename(ctx){ return ctx.name.replace("001", "一号"); }"#;
+        let mut s = session_with(
+            vec![entry("IMG_001.txt")],
+            vec![
+                rule("replace", &[("find", "IMG_"), ("with", ""), ("all", "true")]),
+                rule("jscript", &[("source", js)]),
+            ],
+        );
+        let out = replan_with_js(s.clone()).expect("plan ok");
+        assert_eq!(out.rows[0].to_name, "一号.txt", "JS 应看到上游规则结果（001.txt）");
+
+        // 再把下游规则接在后面（insert 前缀），验证 JS 输出继续参与下游
+        s.rules.push(rule("insert", &[("text", "out_"), ("at", "prefix")]));
+        let out2 = replan_with_js(s).expect("plan ok 2");
+        assert_eq!(out2.rows[0].to_name, "out_一号.txt", "下游规则应基于 JS 的输出继续加工");
+    }
+
+    #[test]
+    fn js_error_is_reported() {
+        let mut s = session_with(
+            vec![entry("a.txt")],
+            vec![rule("jscript", &[("source", "function rename(ctx){ while(true){} }")])],
+        );
+        s.rules[0].body.insert("source".to_string(), "var x=1;".to_string().into());
+        let err = replan_with_js(s);
+        assert!(err.is_err(), "缺少 rename 函数应报错");
+    }
+
+    #[test]
+    fn no_js_keeps_engine_plan() {
+        let s = session_with(
+            vec![entry("a.txt")],
+            vec![rule("replace", &[("find", "a"), ("with", "b"), ("all", "true")])],
+        );
+        let out = replan_with_js(s).expect("plan ok");
+        // 无 JS 规则时不做重算，行由引擎维护（这里只断言不报错）
+        assert!(out.rows.is_empty() || !out.rows[0].to_name.is_empty());
+    }
 }

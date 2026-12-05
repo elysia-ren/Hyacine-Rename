@@ -10,6 +10,8 @@ name = "hyacine-rename"
 path = "src/main.rs"
 
 [dependencies]
+# JS 脚本规则：宿主内同步执行（无 DOM / 无 IPC / 可设预算）
+rquickjs = { version = "0.15", features = ["full"] }
 umber-protocol = { path = "../vendor/umber/umber-protocol" }
 umber-provider = { path = "../vendor/umber/umber-provider" }
 umber-model = { path = "../vendor/umber/umber-model" }

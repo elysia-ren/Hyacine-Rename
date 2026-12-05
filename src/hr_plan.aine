@@ -1,6 +1,13 @@
 // hr_plan —— 规划 + 校验（纯函数：entries × rules → PlanRows）
 // 管线顺序 = 规则数组顺序；冲突/非法/保留名/长度在此定级；两阶段标记在此判定。
 
+struct HrPlanName {
+    name: String
+    to_dir: String
+    err: String        // 规则链错误（保护词 / CSV 缺失 / 正则错误等）
+    err_rule: String
+}
+
 struct HrPlanRow {
     index: i64
     entry_path: String
@@ -188,6 +195,14 @@ fn hr_build_plan_x(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: Str
 
 // 完整版：排除集 + 手动编辑覆盖（A9；键 = entry_path，值 = 目标名）
 fn hr_build_plan_ov(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: String, excluded: Vec<i64>, overrides: Map) -> Vec<HrPlanRow> {
+    var no_names: Vec<String> = []
+    let names = hr_plan_apply_rules(entries, rules, fs, sep, no_names, no_names)
+    return hr_plan_assemble(entries, names, fs, sep, excluded, overrides)
+}
+
+// 算名段：entries × rules → 每条中间名与目标目录（不做文件系统校验，不碰磁盘）
+// starts / start_dirs 为空 = 从条目原名起算；非空 = 从给定中间态续算（供宿主插入 JS 规则后继续）
+fn hr_plan_apply_rules(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: String, starts: Vec<String>, start_dirs: Vec<String>) -> Vec<HrPlanName> {
     // 预计算 R06 计数器（每条 number 规则一组）
     var num_counters: Vec<Vec<i64>> = []
     var ri = 0
@@ -260,15 +275,26 @@ fn hr_build_plan_ov(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: St
         ri += 1
     }
 
-    var rows: Vec<HrPlanRow> = []
+    var out: Vec<HrPlanName> = []
     var i = 0
     while i < entries.len() {
         let e = entries[i]
         var name = e.name
+        if starts.len() > i {
+            if starts[i].len() > 0 {
+                name = starts[i]
+            }
+        }
         var to_dir = e.dir
+        if start_dirs.len() > i {
+            if start_dirs[i].len() > 0 {
+                to_dir = start_dirs[i]
+            }
+        }
         var row_err = ""
         var row_err_rule = ""
         ri = 0
+        let e = entries[i]
         while ri < rules.len() {
             let rule = rules[ri]
             if !rule.enabled {
@@ -382,6 +408,28 @@ fn hr_build_plan_ov(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep: St
             }
             name = nn
             ri += 1
+        }
+        out.push(HrPlanName { name: name, to_dir: to_dir, err: row_err, err_rule: row_err_rule })
+        i += 1
+    }
+    return out
+}
+
+// 装配段：中间名 + 文件系统校验 + 手动覆盖 + 占用 + 冲突 → 计划行
+fn hr_plan_assemble(entries: Vec<HrEntry>, names: Vec<HrPlanName>, fs: HrFs, sep: String, excluded: Vec<i64>, overrides: Map) -> Vec<HrPlanRow> {
+    var rows: Vec<HrPlanRow> = []
+    var i = 0
+    while i < entries.len() {
+        let e = entries[i]
+        var name = e.name
+        var to_dir = e.dir
+        var row_err = ""
+        var row_err_rule = ""
+        if names.len() > i {
+            name = names[i].name
+            to_dir = names[i].to_dir
+            row_err = names[i].err
+            row_err_rule = names[i].err_rule
         }
         // 手动编辑覆盖：整名替换（随后走同一套校验/冲突/日志）
         var override_to = ""

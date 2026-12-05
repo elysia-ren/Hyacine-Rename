@@ -30,6 +30,14 @@ fn hr_session_new(profile: String, sep: String, journal_path: String) -> HrSessi
     }
 }
 
+
+// 直接设置计划行（宿主用：JS 规则参与栈顺序时的分段规划结果）
+fn hr_ses_set_rows(ses: HrSession, rows: Vec<HrPlanRow>) -> HrSession {
+    var s2 = ses
+    s2.rows = rows
+    return s2
+}
+
 fn hr_ses_with_rows(ses: HrSession) -> HrSession {
     var s2 = ses
     s2.rows = hr_build_plan_ov(s2.entries, s2.rules, hr_fs_preset(s2.profile), s2.sep, s2.excluded, s2.overrides)

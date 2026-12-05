@@ -1570,6 +1570,24 @@ impl Default for HrCsvMap {
 }
 
 #[derive(Clone, PartialEq, Debug)]
+struct HrPlanName {
+    name: String,
+    to_dir: String,
+    err: String,
+    err_rule: String,
+}
+
+impl Default for HrPlanName {
+    fn default() -> Self { HrPlanName {
+            name: String::new(),
+            to_dir: String::new(),
+            err: String::new(),
+            err_rule: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
 struct HrPlanRow {
     index: i64,
     entry_path: String,
@@ -1752,6 +1770,12 @@ impl __Disp for HrNameCheck {
 impl __Disp for HrPattern {
     fn __disp(&self) -> String {
         "HrPattern { ".to_string() + &(vec!["name".to_string() + ": " + &self.name.__disp(), "pattern".to_string() + ": " + &self.pattern.__disp(), "hint".to_string() + ": " + &self.hint.__disp()]).join(", ") + " }"
+    }
+}
+
+impl __Disp for HrPlanName {
+    fn __disp(&self) -> String {
+        "HrPlanName { ".to_string() + &(vec!["name".to_string() + ": " + &self.name.__disp(), "to_dir".to_string() + ": " + &self.to_dir.__disp(), "err".to_string() + ": " + &self.err.__disp(), "err_rule".to_string() + ": " + &self.err_rule.__disp()]).join(", ") + " }"
     }
 }
 
@@ -2771,6 +2795,12 @@ fn hr_ov_clear_all(mut ses: HrSession) -> HrSession {
 
 fn hr_session_new(mut profile: String, mut sep: String, mut journal_path: String) -> HrSession {
     return HrSession { roots: Vec::new(), scan_opt: hr_scan_default_options(), profile: profile.clone(), sep: sep.clone(), rules: Vec::new(), entries: Vec::new(), rows: Vec::new(), excluded: Vec::new(), overrides: __Map::<__Val>::new(), selected: Vec::new(), journal_path: journal_path.clone(), last_renamed: 0i64, last_failed: 0i64, last_skipped: 0i64, last_ok: true, }
+}
+
+fn hr_ses_set_rows(mut ses: HrSession, mut rows: Vec<HrPlanRow>) -> HrSession {
+    let mut s2 = ses.clone();
+    s2.rows = rows.clone();
+    return s2.clone()
 }
 
 fn hr_ses_with_rows(mut ses: HrSession) -> HrSession {
@@ -5587,6 +5617,12 @@ fn hr_build_plan_x(mut entries: Vec<HrEntry>, mut rules: Vec<HrRule>, mut fs: Hr
 }
 
 fn hr_build_plan_ov(mut entries: Vec<HrEntry>, mut rules: Vec<HrRule>, mut fs: HrFs, mut sep: String, mut excluded: Vec<i64>, mut overrides: __Map<__Val>) -> Vec<HrPlanRow> {
+    let mut no_names: Vec<String> = Vec::new();
+    let mut names = hr_plan_apply_rules(entries.clone().clone(), rules.clone().clone(), fs.clone(), sep.clone(), no_names.clone().clone(), no_names.clone().clone());
+    return hr_plan_assemble(entries.clone().clone(), names.clone().clone(), fs.clone(), sep.clone(), excluded.clone().clone(), overrides.clone().clone())
+}
+
+fn hr_plan_apply_rules(mut entries: Vec<HrEntry>, mut rules: Vec<HrRule>, mut fs: HrFs, mut sep: String, mut starts: Vec<String>, mut start_dirs: Vec<String>) -> Vec<HrPlanName> {
     let mut num_counters: Vec<Vec<i64>> = Vec::new();
     let mut ri = 0i64;
     while ri < ((rules).len() as i64) {
@@ -5650,15 +5686,30 @@ ok = true; }, Err(e) => {  ok = false; }, };
 ;
     ri = __add(ri, 1i64);
 }
-    let mut rows: Vec<HrPlanRow> = Vec::new();
+    let mut out: Vec<HrPlanName> = Vec::new();
     let mut i = 0i64;
     while i < ((entries).len() as i64) {
     let e = entries[(i) as usize].clone().clone();
     let mut name = e.name.clone().clone();
+    if ((starts).len() as i64) > i {
+    if __len_s(&starts[(i) as usize]) > 0i64 {
+    name = starts[(i) as usize].clone().clone();
+}
+;
+}
+;
     let mut to_dir = e.dir.clone().clone();
+    if ((start_dirs).len() as i64) > i {
+    if __len_s(&start_dirs[(i) as usize]) > 0i64 {
+    to_dir = start_dirs[(i) as usize].clone().clone();
+}
+;
+}
+;
     let mut row_err = "".to_string();
     let mut row_err_rule = "".to_string();
     ri = 0i64;
+    let e = entries[(i) as usize].clone().clone();
     while ri < ((rules).len() as i64) {
     let rule = rules[(ri) as usize].clone().clone();
     if !(rule.enabled.clone()) {
@@ -5772,6 +5823,28 @@ continue; }, };
     name = nn.clone();
     ri = __add(ri, 1i64);
 }
+    out.push(HrPlanName { name: name.clone(), to_dir: to_dir.clone(), err: row_err.clone(), err_rule: row_err_rule.clone(), });
+    i = __add(i, 1i64);
+}
+    return out.clone().clone().clone()
+}
+
+fn hr_plan_assemble(mut entries: Vec<HrEntry>, mut names: Vec<HrPlanName>, mut fs: HrFs, mut sep: String, mut excluded: Vec<i64>, mut overrides: __Map<__Val>) -> Vec<HrPlanRow> {
+    let mut rows: Vec<HrPlanRow> = Vec::new();
+    let mut i = 0i64;
+    while i < ((entries).len() as i64) {
+    let e = entries[(i) as usize].clone().clone();
+    let mut name = e.name.clone().clone();
+    let mut to_dir = e.dir.clone().clone();
+    let mut row_err = "".to_string();
+    let mut row_err_rule = "".to_string();
+    if ((names).len() as i64) > i {
+    name = names[(i) as usize].clone().name.clone().clone();
+    to_dir = names[(i) as usize].clone().to_dir.clone().clone();
+    row_err = names[(i) as usize].clone().err.clone().clone();
+    row_err_rule = names[(i) as usize].clone().err_rule.clone().clone();
+}
+;
     let mut override_to = "".to_string();
     let ov = overrides.get(&e.path.clone()).cloned();
     match (ov).clone() { Some(v) => {  let vv = format!("{}", (v).__disp());

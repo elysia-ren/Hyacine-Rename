@@ -5,6 +5,7 @@
 
 mod ai;
 mod engine;
+mod jscript;
 mod selftest;
 mod state;
 

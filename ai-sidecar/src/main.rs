@@ -53,8 +53,8 @@ move_into={template}（子目录模板，禁止绝对路径与 ..）。\
 输出一个完整的 JavaScript 函数定义：function rename(ctx){...}，\
 ctx 字段：name（完整文件名，含扩展名）/ ext（不含点的扩展名）/ dir（所在目录）/ index（从 1 开始的计数）。\
 必须 return 新的完整文件名字符串；返回原文件名表示不改名。\
-可使用标准 JavaScript（String/Number/RegExp/Array 等），禁止 DOM、fetch、require、import。\
-只输出 JS 代码，不要解释，不要代码围栏。".to_string()
+脚本在独立沙箱里同步执行：可用 String / Number / Math / RegExp / Array / JSON 等标准内置，禁止 DOM、window、fetch、XMLHttpRequest、require、import、Promise/async（超 5 秒会被中断）。\
+只输出 function rename(ctx){...} 这一份代码，不要其他顶层语句，不要解释，不要代码围栏。".to_string()
     }
     // 未知目标按规则组处理（Aine 脚本已移除）
     system_prompt("rules")

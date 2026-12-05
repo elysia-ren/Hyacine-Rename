@@ -153,6 +153,10 @@ fn hr_exec_apply(j: HrJournal) -> Result<HrExecOutcome, String> {
         i += 1
     }
 
+    // 阶段落盘：第 1 遍结果先写盘，崩溃后可据此判断哪些已完成
+    let jp1 = HrJournal { id: j.id, created: j.created, path: j.path, rows: rows1 }
+    let _ = hr_journal_save_atomic(jp1)
+
     // ── 第 2 遍：只把 blocked 行的源搬到唯一临时名 ──
     var tmp_of = Map.new()   // 行号 → 临时名
     var rows2: Vec<HrJournalRow> = []
@@ -186,6 +190,10 @@ fn hr_exec_apply(j: HrJournal) -> Result<HrExecOutcome, String> {
         i += 1
     }
 
+    // 阶段落盘：暂存完成（此时源已离场，崩溃后从日志能看出 staged）
+    let jp2 = HrJournal { id: j.id, created: j.created, path: j.path, rows: rows2 }
+    let _ = hr_journal_save_atomic(jp2)
+
     // ── 第 3 遍：临时名搬到目标；单行失败只回滚该行 ──
     var rows3: Vec<HrJournalRow> = []
     i = 0
@@ -204,13 +212,18 @@ fn hr_exec_apply(j: HrJournal) -> Result<HrExecOutcome, String> {
                 st.two_phase += 1
                 st = hr_exec_log_push(st, f"[{i}] ✓ {r.from_path} → {r.to_path}（经临时名）")
             } else {
-                // 回滚：临时名退回原位，避免文件停在临时名上
+                // 回滚：临时名退回原位；退不回去必须把临时名报出来，别让文件悄悄改名
+                var rolled = false
                 if tmp.len() > 0 && file_exists(tmp) {
-                    let _ = file_rename(tmp, r.from_path)
+                    rolled = file_rename(tmp, r.from_path)
                 }
                 status = "failed"
                 st.failed += 1
-                st = hr_exec_log_push(st, f"[{i}] 失败：{r.from_path} → {r.to_path}（已回滚）")
+                if rolled {
+                    st = hr_exec_log_push(st, f"[{i}] 失败：{r.from_path} → {r.to_path}（已回滚）")
+                } else {
+                    st = hr_exec_log_push(st, f"[{i}] 失败且回滚未完成：文件现在位于 {tmp}，请手动改回 {r.from_path}")
+                }
             }
         }
         rows3.push(hr_exec_row(r, status))
@@ -356,11 +369,16 @@ fn hr_exec_undo(j: HrJournal) -> Result<HrExecOutcome, String> {
                 st = hr_exec_log_push(st, f"[{k}] ✓ 还原 {r.to_path} → {r.from_path}（经临时名）")
                 out[k] = hr_exec_row(r, "undone")
             } else {
+                var back = false
                 if tmp.len() > 0 && file_exists(tmp) {
-                    let _ = file_rename(tmp, r.to_path)
+                    back = file_rename(tmp, r.to_path)
                 }
                 st.failed += 1
-                st = hr_exec_log_push(st, f"[{k}] 失败：还原 {r.to_path}（已退回）")
+                if back {
+                    st = hr_exec_log_push(st, f"[{k}] 失败：还原 {r.to_path}（已退回）")
+                } else {
+                    st = hr_exec_log_push(st, f"[{k}] 失败且退回未完成：文件现在位于 {tmp}，请手动改回 {r.to_path}")
+                }
             }
         }
         k += 1

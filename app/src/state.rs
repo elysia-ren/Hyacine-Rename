@@ -265,7 +265,8 @@ fn replan_with_js(session: HrSession) -> Result<HrSession, String> {
         }
         let outs = jscript::apply(&src, &rows)?;
         for (idx, v) in outs.into_iter().enumerate() {
-            if idx < acc.len() {
+            // 脚本返回空串 = 本行不改名：保留上游结果（不能退回原始名，也不能产生空名）
+            if idx < acc.len() && !v.is_empty() {
                 acc[idx].name = v;
             }
         }
@@ -323,14 +324,56 @@ fn next_journal_path() -> String {
     }
 }
 
+// 取状态锁；若前一次命令 panic 中毒，仍恢复使用（否则一条命令崩溃会让整个应用永久失效）
+fn lock_state(st: &Arc<Mutex<HostState>>) -> std::sync::MutexGuard<'_, HostState> {
+    match st.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+// 只有这些命令会改变「条目 / 规则 / 排除集 / 覆盖」，需要重算含 JS 的计划
+fn plan_may_change(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "load"
+            | "clear"
+            | "set_rules"
+            | "reorder_rules"
+            | "rule_ops"
+            | "set_scan_opt"
+            | "replan"
+            | "apply"
+            | "undo"
+            | "set_override"
+            | "clear_override"
+            | "clear_overrides"
+            | "exclude_selected"
+            | "only_ok"
+            | "include_all"
+            | "select_indices"
+            | "restore_selected"
+            | "profile_load"
+            | "profile_save"
+    )
+}
+
 // 命令分发（工作线程执行）→ 返回推给页面的 Eval 脚本
 pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
     let req: Value = serde_json::from_str(msg).ok()?;
     let cmd = req.get("cmd").and_then(|v| v.as_str())?.to_string();
-    let mut g = st.lock().unwrap();
-    // 规则含 JS 脚本时，用「分段规划」刷新计划行（JS 参与栈顺序；无 JS 规则时零开销）
-    if has_enabled_js(&g.session.rules) {
-        if let Ok(next) = replan_with_js(g.session.clone()) {
+
+    // 锁中毒恢复：某个命令 panic 后，不能让后续所有命令都拿不到锁
+    let mut g = lock_state(st);
+
+    // 规则含 JS 脚本时刷新计划行（JS 参与栈顺序）。
+    // 只对会改变计划的命令做，且**释放锁**再跑脚本：JS 有 5 秒预算，持锁跑会阻塞所有其它命令。
+    if plan_may_change(&cmd) && has_enabled_js(&g.session.rules) {
+        let clone = g.session.clone();
+        drop(g);
+        let planned = replan_with_js(clone);
+        g = lock_state(st);
+        if let Ok(next) = planned {
             g.session = next;
         }
     }
@@ -339,25 +382,6 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
     let mut ai_ok = false;
 
     match cmd.as_str() {
-        "pick_file" => {
-            // 原生资源管理器选择（rfd）；对话框在 worker 线程阻塞，选完经 Eval 回填输入框
-            let target = req
-                .get("target")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            drop(g);
-            let picked = rfd::FileDialog::new().pick_file();
-            let Some(path) = picked else {
-                return None; // 用户取消：无事件
-            };
-            let path_s = path.to_string_lossy().into_owned();
-            return Some(eval(&json!({
-                "event": "picked",
-                "target": target,
-                "path": path_s,
-            })));
-        }
         "pick_folder" => {
             let target = req
                 .get("target")
@@ -392,56 +416,6 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
                 "target": "files",
                 "paths": list,
             })));
-        }
-        "catalog_search" => {
-            let query = req
-                .get("query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
-            let entries = catalog_entries();
-            let mut hits: Vec<Value> = Vec::new();
-            for e in &entries {
-                let hay = serde_json::to_string(e).unwrap_or_default().to_lowercase();
-                if query.is_empty() || hay.contains(&query) {
-                    let id = entry_field(e, "canonical_id");
-                    let name = e.get("display_name").and_then(|v| v.as_str()).unwrap_or(&id);
-                    let org = entry_field(e, "organization");
-                    hits.push(json!({ "id": id, "name": name, "org": org }));
-                    if hits.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            let total = entries.len();
-            let payload = json!({ "event": "catalog", "kind": "search", "total": total, "hits": hits });
-            return Some(eval(&payload));
-        }
-        "catalog_vendors" => {
-            // 厂商列表：identities 按 organization 分组计数（示例 UI 左栏数据源）
-            let entries = catalog_entries();
-            let mut orgs: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-            for e in &entries {
-                let org = entry_field(e, "organization");
-                if org.is_empty() {
-                    continue;
-                }
-                *orgs.entry(org).or_insert(0) += 1;
-            }
-            let mut list: Vec<Value> = orgs
-                .into_iter()
-                .map(|(org, count)| json!({ "org": org, "count": count }))
-                .collect();
-            list.sort_by(|a, b| {
-                let ca = a.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                let cb = b.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                cb.cmp(&ca).then_with(|| {
-                    a.get("org").and_then(|v| v.as_str()).unwrap_or("").cmp(b.get("org").and_then(|v| v.as_str()).unwrap_or(""))
-                })
-            });
-            let payload = json!({ "event": "catalog", "kind": "vendors", "total": entries.len(), "orgs": list });
-            return Some(eval(&payload));
         }
         "vendor_presets" => {
             // Umber 官方厂商预设（umber-ui）：分组/中文名/端点/Key 页，运行时直调
@@ -583,12 +557,6 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
             }
             status = "扫描选项已更新".to_string();
         }
-        "set_profile" => {
-            let p = req.get("profile").and_then(|v| v.as_str()).unwrap_or("NTFS").to_string();
-            g.session.profile = p;
-            g.session = hr_ses_replan(g.session.clone());
-            status = format!("档案已切换：{}", g.session.profile);
-        }
         "apply" => {
             status = "应用完成".to_string();
             // 每批一份日志（journals/<时间戳>-<序号>.jsonl），撤销针对最新批次
@@ -603,14 +571,6 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
         "undo" => {
             status = "撤销完成".to_string();
             g.session = hr_ses_undo_last(g.session.clone());
-        }
-        "only_ok" => {
-            g.session = hr_ses_only_ok(g.session.clone());
-            status = "已过滤：仅看可执行".to_string();
-        }
-        "include_all" => {
-            g.session = hr_ses_include_all(g.session.clone());
-            status = "已恢复全部包含".to_string();
         }
         "set_rules" => {
             if let Some(rules) = rules_of(req.get("rules")) {
@@ -727,8 +687,9 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
             status = "已清除该行改写".to_string();
         }
         "script_test_js" => {
-            // 宿主沙箱试跑：3 个样例，5 秒预算；结果回页面显示
+            // 宿主沙箱试跑：3 个样例，5 秒预算；结果回页面显示（先放锁，脚本可能跑到 5 秒）
             let source = req.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            drop(g);
             let samples = [
                 ("IMG_1001.jpg", "jpg"),
                 ("report.pdf", "pdf"),
@@ -758,28 +719,6 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
                 Err(e) => json!({ "event": "script_test_js", "ok": false, "error": e }),
             };
             return Some(eval(&payload));
-        }
-        "set_js_overrides" => {
-            // JS 脚本规则的覆盖集合：set 写入 / clear 清除（键为行 index）
-            if let Some(setm) = req.get("set").and_then(|v| v.as_object()) {
-                for (k, v) in setm {
-                    let Ok(idx) = k.parse::<i64>() else { continue };
-                    if idx < 0 {
-                        continue;
-                    }
-                    g.session = hr_ov_set(g.session.clone(), idx, v.as_str().unwrap_or("").to_string());
-                }
-            }
-            if let Some(clear) = req.get("clear").and_then(|v| v.as_array()) {
-                for v in clear {
-                    let idx = v.as_i64().unwrap_or(-1);
-                    if idx < 0 {
-                        continue;
-                    }
-                    g.session = hr_ov_clear(g.session.clone(), idx);
-                }
-            }
-            status = "脚本规则已应用".to_string();
         }
         "clear_overrides" => {
             g.session = hr_ov_clear_all(g.session.clone());
@@ -825,11 +764,11 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
                 .map(|p| p.to_string_lossy().into_owned());
             drop(g);
             let exe = {
-                let g = st.lock().unwrap();
+                let g = lock_state(st);
                 g.ai_sidecar.clone().or_else(ai::sidecar_path)
             };
             let Some(exe) = exe else {
-                let g = st.lock().unwrap();
+                let g = lock_state(st);
                 let mut payload = session_json(&g.session, &g.views, &g.profiles_dir, &g.settings, "");
                 if let Some(o) = payload.as_object_mut() {
                     o.insert("event".into(), json!("ai"));
@@ -849,7 +788,7 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
             ) {
                 Ok(rules) => {
                     let n = rules.len();
-                    let mut g = st.lock().unwrap();
+                    let mut g = lock_state(st);
                     // 追加而非覆盖：AI 新增的规则接到现有规则组末尾
                     let mut merged = g.session.rules.clone();
                     merged.extend(rules);
@@ -909,37 +848,6 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
                 Err(ProbeErr::Fail(e)) => Some(eval(&json!({ "event": "ai_test", "ok": false, "message": e }))),
             };
         }
-        "journal_read" => {
-            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            match hr_journal_load(path.clone()) {
-                Ok(j) => {
-                    let rows: Vec<Value> = j
-                        .rows
-                        .iter()
-                        .map(|r| json!({ "from": r.from_path, "to": r.to_path }))
-                        .collect();
-                    let payload = json!({
-                        "event": "journal", "ok": true, "path": j.path,
-                        "id": j.id, "rows": rows,
-                    });
-                    return Some(eval(&payload));
-                }
-                Err(e) => {
-                    return Some(eval(&json!({ "event": "journal", "ok": false, "error": e })));
-                }
-            }
-        }
-        "fs_info" => {
-            let profile = req.get("profile").and_then(|v| v.as_str()).unwrap_or("NTFS").to_string();
-            let fs = hr_fs_preset(profile.clone());
-            let payload = json!({
-                "event": "fs_info", "profile": fs.name,
-                "case_insensitive": fs.case_insensitive,
-                "illegal": fs.illegal, "reserved": fs.reserved,
-                "name_max": fs.name_max, "len_unit": fs.len_unit,
-            });
-            return Some(eval(&payload));
-        }
         "settings_save" => {
             let Some(o) = req.get("settings").and_then(|v| v.as_object()) else {
                 return None;
@@ -964,13 +872,6 @@ pub fn dispatch(st: &Arc<Mutex<HostState>>, msg: &str) -> Option<EngineEvent> {
                 serde_json::to_string_pretty(&g.settings).unwrap_or_else(|_| "{}".into()),
             );
             status = "设置已保存".to_string();
-        }
-        "settings_get" => {
-            let payload = json!({
-                "event": "settings",
-                "settings": g.settings,
-            });
-            return Some(eval(&payload));
         }
         "get_state" => {
             status = String::new();

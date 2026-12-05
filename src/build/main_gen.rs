@@ -5709,7 +5709,6 @@ ok = true; }, Err(e) => {  ok = false; }, };
     let mut row_err = "".to_string();
     let mut row_err_rule = "".to_string();
     ri = 0i64;
-    let e = entries[(i) as usize].clone().clone();
     while ri < ((rules).len() as i64) {
     let rule = rules[(ri) as usize].clone().clone();
     if !(rule.enabled.clone()) {
@@ -6301,6 +6300,8 @@ fn hr_exec_apply(mut j: HrJournal) -> Result<HrExecOutcome, String> {
     rows1.push(hr_exec_row(r.clone(), status.clone()));
     i = __add(i, 1i64);
 }
+    let jp1 = HrJournal { id: j.id.clone(), created: j.created.clone(), path: j.path.clone(), rows: rows1.clone(), };
+    let _ = hr_journal_save_atomic(jp1.clone());
     let mut tmp_of = __Map::new();
     let mut rows2: Vec<HrJournalRow> = Vec::new();
     i = 0i64;
@@ -6337,6 +6338,8 @@ fn hr_exec_apply(mut j: HrJournal) -> Result<HrExecOutcome, String> {
     rows2.push(hr_exec_row(r.clone(), status.clone()));
     i = __add(i, 1i64);
 }
+    let jp2 = HrJournal { id: j.id.clone(), created: j.created.clone(), path: j.path.clone(), rows: rows2.clone(), };
+    let _ = hr_journal_save_atomic(jp2.clone());
     let mut rows3: Vec<HrJournalRow> = Vec::new();
     i = 0i64;
     while i < ((j.rows).len() as i64) {
@@ -6355,13 +6358,19 @@ fn hr_exec_apply(mut j: HrJournal) -> Result<HrExecOutcome, String> {
     st.two_phase = __add(st.two_phase.clone(), 1i64);
     st = hr_exec_log_push(st.clone(), format!("[{}] ✓ {} → {}（经临时名）", (i).__disp(), (r.from_path.clone()).__disp(), (r.to_path.clone()).__disp()));
 } else {
+    let mut rolled = false;
     if ((tmp).len() as i64) > 0i64 && __file_exists(&tmp) {
-    let _ = __file_rename(&tmp, &r.from_path.clone());
+    rolled = __file_rename(&tmp, &r.from_path.clone());
 }
 ;
     status = "failed".to_string();
     st.failed = __add(st.failed.clone(), 1i64);
+    if rolled {
     st = hr_exec_log_push(st.clone(), format!("[{}] 失败：{} → {}（已回滚）", (i).__disp(), (r.from_path.clone()).__disp(), (r.to_path.clone()).__disp()));
+} else {
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败且回滚未完成：文件现在位于 {}，请手动改回 {}", (i).__disp(), (tmp).__disp(), (r.from_path.clone()).__disp()));
+}
+;
 }
 ;
 }
@@ -6517,12 +6526,18 @@ fn hr_exec_undo(mut j: HrJournal) -> Result<HrExecOutcome, String> {
     st = hr_exec_log_push(st.clone(), format!("[{}] ✓ 还原 {} → {}（经临时名）", (k).__disp(), (r.to_path.clone()).__disp(), (r.from_path.clone()).__disp()));
     out[(k) as usize] = hr_exec_row(r.clone(), "undone".to_string());
 } else {
+    let mut back = false;
     if ((tmp).len() as i64) > 0i64 && __file_exists(&tmp) {
-    let _ = __file_rename(&tmp, &r.to_path.clone());
+    back = __file_rename(&tmp, &r.to_path.clone());
 }
 ;
     st.failed = __add(st.failed.clone(), 1i64);
+    if back {
     st = hr_exec_log_push(st.clone(), format!("[{}] 失败：还原 {}（已退回）", (k).__disp(), (r.to_path.clone()).__disp()));
+} else {
+    st = hr_exec_log_push(st.clone(), format!("[{}] 失败且退回未完成：文件现在位于 {}，请手动改回 {}", (k).__disp(), (tmp).__disp(), (r.to_path.clone()).__disp()));
+}
+;
 }
 ;
 }

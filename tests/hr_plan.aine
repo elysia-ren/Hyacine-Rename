@@ -294,7 +294,6 @@ fn hr_plan_apply_rules(entries: Vec<HrEntry>, rules: Vec<HrRule>, fs: HrFs, sep:
         var row_err = ""
         var row_err_rule = ""
         ri = 0
-        let e = entries[i]
         while ri < rules.len() {
             let rule = rules[ri]
             if !rule.enabled {

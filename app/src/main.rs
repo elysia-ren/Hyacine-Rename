@@ -36,6 +36,9 @@ fn main() {
         .with_title("Hyacine Rename")
         .with_inner_size(tao::dpi::LogicalSize::new(1180.0, 760.0))
         .with_window_icon(app_icon())
+        // 窗口底色 = 皮肤底色：WebView2 合成面销毁瞬间露出的就是这层，
+        // 不设则闪默认白（全屏时表现为整屏黑里一块白）
+        .with_background_color((246, 243, 247, 255))
         .build(&event_loop)
         .expect("窗口创建失败");
 
@@ -50,6 +53,8 @@ fn main() {
     let ipc_proxy = proxy.clone();
     let ipc_state = std::sync::Arc::clone(&state);
     let webview = WebViewBuilder::with_web_context(&mut web_context)
+        // WebView2 合成层底色：页面自身背景之外，销毁/重绘瞬间露出的是这层
+        .with_background_color((246, 243, 247, 255))
         .with_html(html)
         .with_ipc_handler(move |req| {
             // JS → Rust：工作线程执行命令，结果经 proxy 回事件循环（主线程 evaluate_script）
@@ -121,10 +126,14 @@ fn main() {
         *control_flow = ControlFlow::Wait;
         match event {
             // 顶栏 × / 任务栏关闭 / Alt+F4 → 退出（tao 需显式响应 CloseRequested）
+            // 先隐藏窗口再退出：隐藏后不再重绘，销毁 WebView2 时不会闪白
             tao::event::Event::WindowEvent {
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => {
+                window.set_visible(false);
+                *control_flow = ControlFlow::Exit;
+            }
             tao::event::Event::UserEvent(EngineEvent::Eval(script)) => {
                 if let Err(e) = webview.evaluate_script(&script) {
                     eprintln!("evaluate_script 失败: {}", e);

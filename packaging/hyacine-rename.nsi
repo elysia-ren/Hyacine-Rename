@@ -1,13 +1,13 @@
 ﻿; Hyacine Rename 安装器脚本（NSIS ≥3.08）
 ; 用法：安装 NSIS 后，右键本文件 → Compile NSIS Script（或 makensis hyacine-rename.nsi）
-; 产物：Hyacine-Rename-0.1.0-win64-setup.exe
+; 产物：Hyacine-Rename-0.2.0-win64-setup.exe
 ; 前置：dist/Hyacine-Rename/ 绿色目录已就绪（本脚本把该目录整树安装到位）
 
 Unicode true
 !include "MUI2.nsh"
 
 !define APPNAME "Hyacine Rename"
-!define VERSION "0.1.0"
+!define VERSION "0.2.0"
 !define PUBLISHER "Hyacine"
 !define EXE "hyacine-rename.exe"
 
